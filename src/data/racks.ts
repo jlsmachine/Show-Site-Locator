@@ -176,7 +176,8 @@ export const DEFAULT_ARRAY_CONFIG: RackArrayConfig = {
 };
 
 export interface StrappedLayoutConfig {
-  counts: Partial<Record<ShellSize, number>>;
+  /** Total shells per caliber; auto-converted to 5-shot racks (or 1-shot drums > 6"). */
+  shellCounts: Partial<Record<ShellSize, number>>;
   strapLengthFt: number;
   groupSpacingFt: number;
   arrayBearingDeg: number;
@@ -186,15 +187,67 @@ export interface StrappedLayoutConfig {
 }
 
 export const DEFAULT_STRAPPED_CONFIG: StrappedLayoutConfig = {
-  counts: {
-    3: 11, // 1 full 12 ft group
-    4: 9, // 1 full 12 ft group
+  shellCounts: {
+    3: 55, // 11 racks -> 1 full 12 ft group
+    4: 45, // 9 racks -> 1 full 12 ft group
   },
   strapLengthFt: DEFAULT_STRAP_LENGTH_FT,
   groupSpacingFt: 5,
   arrayBearingDeg: 0,
   tight3In: false,
 };
+
+export interface ShellRackRequirement {
+  shells: number;
+  racks: number;
+  capacity: number;
+  spareTubes: number;
+  shotsPerRack: number;
+}
+
+/** Converts a total shell count for a given caliber into required 5-shot racks (or 1-shot drums > 6 in.). */
+export function racksNeededForShells(
+  caliber: ShellSize,
+  shellCount: number
+): ShellRackRequirement {
+  const shells = Math.max(0, Math.round(Number.isFinite(shellCount) ? shellCount : 0));
+  const shotsPerRack = caliber > 6 ? 1 : 5;
+  const racks = shells > 0 ? Math.ceil(shells / shotsPerRack) : 0;
+  const capacity = racks * shotsPerRack;
+  return {
+    shells,
+    racks,
+    capacity,
+    spareTubes: Math.max(0, capacity - shells),
+    shotsPerRack,
+  };
+}
+
+/** Finds a clean East offset to the right of all existing groups so newly added groups don't overlap. */
+export function nextNonOverlappingGroupOffset(
+  existingGroups: RackGroup[],
+  newGroupLengthIn: number,
+  aisleFt = 5
+): { offsetEastFt: number; offsetNorthFt: number } {
+  if (existingGroups.length === 0) {
+    return { offsetEastFt: 0, offsetNorthFt: 0 };
+  }
+  let maxRightFt = -Infinity;
+  for (const g of existingGroups) {
+    const halfLenFt = g.lengthIn / 24;
+    const halfStrapFt = g.strapLengthFt / 2;
+    const rad = (g.bearingDeg * Math.PI) / 180;
+    // Projected horizontal half-extent of rotated group box
+    const halfProjEastFt =
+      Math.abs(halfLenFt * Math.cos(rad)) + Math.abs(halfStrapFt * Math.sin(rad));
+    const rightEdge = g.offsetEastFt + halfProjEastFt;
+    if (rightEdge > maxRightFt) maxRightFt = rightEdge;
+  }
+  return {
+    offsetEastFt: Number((maxRightFt + aisleFt + newGroupLengthIn / 24).toFixed(2)),
+    offsetNorthFt: 0,
+  };
+}
 
 export function createRackId(): string {
   return `rack-${Math.random().toString(36).slice(2, 9)}`;
@@ -270,8 +323,8 @@ export function expandGroupToRacks(group: RackGroup): MortarRack[] {
 }
 
 /**
- * Packs requested rack counts into side-by-side 12 ft wood-strapped groups (for <= 6 in. shells)
- * and standalone 24 in. sand drums (for > 6 in. shells per NFPA 1123 Sec. 4.6.2).
+ * Packs requested shell counts into 5-shot racks arranged in side-by-side 12 ft wood-strapped groups
+ * (full straps first, remainder on the last strap for <= 6 in. shells; standalone 24 in. sand drums for > 6 in.).
  */
 export function generateStrappedLayout(config: StrappedLayoutConfig): {
   rackGroups: RackGroup[];
@@ -279,16 +332,18 @@ export function generateStrappedLayout(config: StrappedLayoutConfig): {
 } {
   const strapLengthFt = Math.max(2, config.strapLengthFt || DEFAULT_STRAP_LENGTH_FT);
   const groupSpacingFt = Math.max(1, config.groupSpacingFt || 5);
-  const calibers = (Object.keys(config.counts) as string[])
+  const calibers = (Object.keys(config.shellCounts) as string[])
     .map(Number)
-    .filter((c): c is ShellSize => (config.counts[c as ShellSize] ?? 0) > 0)
+    .filter((c): c is ShellSize => (config.shellCounts[c as ShellSize] ?? 0) > 0)
     .sort((a, b) => a - b);
 
   const rackGroups: RackGroup[] = [];
   const drumItems: Array<{ caliber: ShellSize; preset: RackPreset; label: string }> = [];
 
   for (const caliber of calibers) {
-    const requested = Math.max(0, Math.round(config.counts[caliber] ?? 0));
+    const req = racksNeededForShells(caliber, config.shellCounts[caliber] ?? 0);
+    const requested = req.racks;
+    if (requested <= 0) continue;
     const preset = getRackPreset(caliber, config.tight3In);
 
     if (preset.kind === 'drum' || caliber > 6) {

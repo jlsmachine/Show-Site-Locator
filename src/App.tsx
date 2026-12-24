@@ -18,6 +18,7 @@ import {
   generateStrappedLayout,
   getRackPreset,
   getRackStats,
+  nextNonOverlappingGroupOffset,
   type MortarRack,
   type RackGroup,
   type StrappedLayoutConfig,
@@ -105,14 +106,19 @@ export function App() {
     (caliber: ShellSize) => {
       updatePlan((prev) => {
         const existingCount = prev.rackGroups.filter((g) => g.caliber === caliber).length;
-        const offsetEastFt = Number((prev.rackGroups.length * 6 - 3).toFixed(2));
+        const preset = getRackPreset(caliber, prev.strappedConfig.tight3In);
+        const offset = nextNonOverlappingGroupOffset(
+          prev.rackGroups,
+          preset.lengthIn,
+          prev.strappedConfig.groupSpacingFt
+        );
         const newGroup = createStrappedGroup(caliber, {
           label: `${caliber}" G${existingCount + 1}`,
           strapLengthFt: prev.strappedConfig.strapLengthFt,
           bearingDeg: prev.strappedConfig.arrayBearingDeg,
           tight3In: prev.strappedConfig.tight3In,
-          offsetEastFt,
-          offsetNorthFt: 0,
+          offsetEastFt: offset.offsetEastFt,
+          offsetNorthFt: offset.offsetNorthFt,
         });
         setSelectedGroupId(newGroup.id);
         setSelectedRackId(null);
@@ -218,6 +224,13 @@ export function App() {
     [updatePlan]
   );
 
+  const handleGroupRotate = useCallback(
+    (id: string, bearingDeg: number) => {
+      handleUpdateGroup(id, { bearingDeg });
+    },
+    [handleUpdateGroup]
+  );
+
   const handleRackMove = useCallback(
     (id: string, offsetEastFt: number, offsetNorthFt: number) => {
       updatePlan((prev) => ({
@@ -295,6 +308,27 @@ export function App() {
     },
     [updatePlan]
   );
+
+  // Delete selected group or standalone rack with Delete / Backspace when not typing
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== 'Delete' && e.key !== 'Backspace') return;
+      const target = e.target as HTMLElement | null;
+      const tag = target?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target?.isContentEditable) {
+        return;
+      }
+      if (selectedGroupId) {
+        e.preventDefault();
+        handleDeleteGroup(selectedGroupId);
+      } else if (selectedRackId) {
+        e.preventDefault();
+        handleDeleteRack(selectedRackId);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [selectedGroupId, selectedRackId, handleDeleteGroup, handleDeleteRack]);
 
   const handleDropMarkerAt = useCallback(
     (lngLat: [number, number], type: MarkerType) => {
@@ -515,6 +549,7 @@ export function App() {
           onSelectRack={handleSelectRack}
           onCenterChange={handleCenterChange}
           onGroupMove={handleGroupMove}
+          onGroupRotate={handleGroupRotate}
           onRackMove={handleRackMove}
           onDropGroupAt={handleDropGroupAt}
           onDropRackAt={handleDropRackAt}

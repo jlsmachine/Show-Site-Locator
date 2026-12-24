@@ -31,6 +31,7 @@ import {
   getRackStats,
   groupUsedSpanIn,
   maxRacksOnStrap,
+  racksNeededForShells,
   validateRackSpacing,
   type MortarRack,
   type RackGroup,
@@ -161,9 +162,9 @@ export function Sidebar({
     onUpdatePlan((prev) => ({ ...prev, center: [lng, lat] }));
   };
 
-  const updateStrappedCount = (caliber: ShellSize, delta: number) => {
-    const nextCounts = { ...plan.strappedConfig.counts };
-    const nextVal = Math.max(0, Math.min(80, (nextCounts[caliber] ?? 0) + delta));
+  const setShellCount = (caliber: ShellSize, rawValue: number) => {
+    const nextCounts = { ...plan.strappedConfig.shellCounts };
+    const nextVal = Math.max(0, Math.min(2000, Math.round(rawValue || 0)));
     if (nextVal === 0) {
       delete nextCounts[caliber];
     } else {
@@ -171,9 +172,40 @@ export function Sidebar({
     }
     onUpdatePlan((prev) => ({
       ...prev,
-      strappedConfig: { ...prev.strappedConfig, counts: nextCounts },
+      strappedConfig: { ...prev.strappedConfig, shellCounts: nextCounts },
     }));
   };
+
+  const adjustShellCount = (caliber: ShellSize, delta: number) => {
+    setShellCount(caliber, (plan.strappedConfig.shellCounts[caliber] ?? 0) + delta);
+  };
+
+  const shellPlanSummary = ARRAY_CALIBER_CHOICES.reduce(
+    (acc, cal) => {
+      const shells = plan.strappedConfig.shellCounts[cal] ?? 0;
+      if (shells <= 0) return acc;
+      const req = racksNeededForShells(cal, shells);
+      acc.shells += req.shells;
+      acc.racks += req.racks;
+      if (cal <= 6) {
+        const preset = getRackPreset(cal, plan.strappedConfig.tight3In);
+        const gapIn =
+          plan.strappedConfig.customGapIn !== undefined
+            ? plan.strappedConfig.customGapIn
+            : defaultParallelGapIn(cal);
+        const perStrap = maxRacksOnStrap(
+          preset.widthIn,
+          gapIn,
+          plan.strappedConfig.strapLengthFt
+        );
+        acc.groups += Math.ceil(req.racks / perStrap);
+      } else {
+        acc.drums += req.racks;
+      }
+      return acc;
+    },
+    { shells: 0, racks: 0, groups: 0, drums: 0 }
+  );
 
   return (
     <aside className={`sidebar ${open ? 'open' : ''}`} aria-label="Show planning controls">
@@ -539,17 +571,18 @@ export function Sidebar({
             </section>
 
             <section className="sidebar-section">
-              <h2 className="section-heading">12 ft wood-strapped group builder</h2>
+              <h2 className="section-heading">Show shell counts (auto-layout)</h2>
               <p className="section-note">
-                Parallel 5-shot racks strapped across both ends. Counts auto-pack into full{' '}
-                {plan.strappedConfig.strapLengthFt} ft groups (shells over 6" become standalone
-                sand drums).
+                Enter total shells per size. Packs full {plan.strappedConfig.strapLengthFt} ft
+                straps first, remainder on the last strap (shells over 6" become standalone sand
+                drums).
               </p>
 
               <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
                 {ARRAY_CALIBER_CHOICES.map((cal) => {
                   const preset = getRackPreset(cal, plan.strappedConfig.tight3In);
-                  const count = plan.strappedConfig.counts[cal] ?? 0;
+                  const shells = plan.strappedConfig.shellCounts[cal] ?? 0;
+                  const req = racksNeededForShells(cal, shells);
                   const gapIn =
                     plan.strappedConfig.customGapIn !== undefined
                       ? plan.strappedConfig.customGapIn
@@ -559,46 +592,78 @@ export function Sidebar({
                     gapIn,
                     plan.strappedConfig.strapLengthFt
                   );
+                  const straps =
+                    preset.kind === 'drum' || req.racks === 0
+                      ? 0
+                      : Math.ceil(req.racks / perStrap);
+                  const step = preset.kind === 'drum' ? 1 : 5;
+
                   return (
-                    <div key={cal} className="caliber-stepper-row">
-                      <div className="caliber-stepper-label">
-                        <span
-                          className="swatch"
-                          style={{ background: CALIBER_COLORS[cal].fill }}
-                        />
-                        <span>
-                          {formatShellSize(cal)}{' '}
-                          {preset.kind === 'drum' ? (
-                            <span style={{ color: 'var(--text-muted)' }}>drum (1)</span>
-                          ) : (
+                    <div key={cal} className="shell-row">
+                      <div className="shell-row-top">
+                        <div className="caliber-stepper-label">
+                          <span
+                            className="swatch"
+                            style={{ background: CALIBER_COLORS[cal].fill }}
+                          />
+                          <span>
+                            {formatShellSize(cal)}{' '}
                             <span style={{ color: 'var(--text-muted)' }}>
-                              ({perStrap}/strap)
+                              {preset.kind === 'drum' ? 'drum' : `(${perStrap}/strap)`}
                             </span>
-                          )}
-                        </span>
+                          </span>
+                        </div>
+                        <div className="stepper-controls">
+                          <button
+                            type="button"
+                            className="icon-btn"
+                            onClick={() => adjustShellCount(cal, -step)}
+                            aria-label={`Decrease ${cal} inch shells`}
+                          >
+                            <Minus size={13} />
+                          </button>
+                          <input
+                            type="number"
+                            min={0}
+                            max={2000}
+                            className="shell-count-input"
+                            value={shells}
+                            onChange={(e) => setShellCount(cal, Number(e.target.value))}
+                            aria-label={`${cal} inch shell count`}
+                          />
+                          <button
+                            type="button"
+                            className="icon-btn"
+                            onClick={() => adjustShellCount(cal, step)}
+                            aria-label={`Increase ${cal} inch shells`}
+                          >
+                            <Plus size={13} />
+                          </button>
+                        </div>
                       </div>
-                      <div className="stepper-controls">
-                        <button
-                          type="button"
-                          className="icon-btn"
-                          onClick={() => updateStrappedCount(cal, -1)}
-                          aria-label={`Remove ${cal} inch rack`}
-                        >
-                          <Minus size={13} />
-                        </button>
-                        <span className="stepper-val">{count}</span>
-                        <button
-                          type="button"
-                          className="icon-btn"
-                          onClick={() => updateStrappedCount(cal, 1)}
-                          aria-label={`Add ${cal} inch rack`}
-                        >
-                          <Plus size={13} />
-                        </button>
-                      </div>
+                      {shells > 0 && (
+                        <div className="shell-row-meta">
+                          {preset.kind === 'drum'
+                            ? `${req.racks} standalone sand drum${req.racks === 1 ? '' : 's'}`
+                            : `${req.racks} rack${req.racks === 1 ? '' : 's'} · ${straps} strap${
+                                straps === 1 ? '' : 's'
+                              }${req.spareTubes > 0 ? ` · ${req.spareTubes} spare tube${req.spareTubes === 1 ? '' : 's'}` : ''}`}
+                        </div>
+                      )}
                     </div>
                   );
                 })}
+              </div>
+
+              <div className="notice-box tabular">
+                Layout total: <strong>{shellPlanSummary.shells}</strong> shells{' -> '}
+                <strong>{shellPlanSummary.racks}</strong> racks (
+                <strong>{shellPlanSummary.groups}</strong> strapped group
+                {shellPlanSummary.groups === 1 ? '' : 's'}
+                {shellPlanSummary.drums > 0
+                  ? `, ${shellPlanSummary.drums} drum${shellPlanSummary.drums === 1 ? '' : 's'}`
+                  : ''}
+                )
               </div>
 
               <label className="checkbox-row">
@@ -686,7 +751,7 @@ export function Sidebar({
                 className="btn-primary"
                 onClick={() => onGenerateStrappedLayout(plan.strappedConfig)}
               >
-                Generate {plan.strappedConfig.strapLengthFt} ft groups
+                Layout racks from shell counts
               </button>
 
               <div
@@ -895,21 +960,90 @@ export function Sidebar({
                     </label>
                   </div>
 
-                  <label className="field-label">
-                    Rotation ({Math.round(selectedGroup.bearingDeg)} deg)
+                  <div className="field-row">
+                    <span className="field-label" style={{ flex: 1 }}>
+                      Rotation (deg)
+                    </span>
                     <input
-                      type="range"
+                      type="number"
                       min={0}
                       max={359}
-                      className="range-field"
-                      value={selectedGroup.bearingDeg}
-                      onChange={(e) =>
+                      className="shell-count-input"
+                      value={Math.round(selectedGroup.bearingDeg)}
+                      onChange={(e) => {
+                        const val = Number(e.target.value);
+                        if (Number.isFinite(val)) {
+                          onUpdateGroup(selectedGroup.id, {
+                            bearingDeg: ((Math.round(val) % 360) + 360) % 360,
+                          });
+                        }
+                      }}
+                      aria-label="Group rotation degrees"
+                    />
+                  </div>
+                  <input
+                    type="range"
+                    min={0}
+                    max={359}
+                    className="range-field"
+                    value={selectedGroup.bearingDeg}
+                    onChange={(e) =>
+                      onUpdateGroup(selectedGroup.id, {
+                        bearingDeg: Number(e.target.value),
+                      })
+                    }
+                    aria-label="Group rotation slider"
+                  />
+                  <div className="quick-rotate-row">
+                    <button
+                      type="button"
+                      className="btn-secondary"
+                      style={{ height: 30, padding: 0 }}
+                      onClick={() =>
                         onUpdateGroup(selectedGroup.id, {
-                          bearingDeg: Number(e.target.value),
+                          bearingDeg: ((selectedGroup.bearingDeg - 15) % 360 + 360) % 360,
                         })
                       }
-                    />
-                  </label>
+                    >
+                      -15°
+                    </button>
+                    <button
+                      type="button"
+                      className="btn-secondary"
+                      style={{ height: 30, padding: 0 }}
+                      onClick={() =>
+                        onUpdateGroup(selectedGroup.id, {
+                          bearingDeg: ((selectedGroup.bearingDeg + 15) % 360 + 360) % 360,
+                        })
+                      }
+                    >
+                      +15°
+                    </button>
+                    <button
+                      type="button"
+                      className="btn-secondary"
+                      style={{ height: 30, padding: 0 }}
+                      onClick={() =>
+                        onUpdateGroup(selectedGroup.id, {
+                          bearingDeg: ((selectedGroup.bearingDeg + 90) % 360 + 360) % 360,
+                        })
+                      }
+                    >
+                      +90°
+                    </button>
+                    <button
+                      type="button"
+                      className="btn-secondary"
+                      style={{ height: 30, padding: 0 }}
+                      onClick={() => onUpdateGroup(selectedGroup.id, { bearingDeg: 0 })}
+                    >
+                      0°
+                    </button>
+                  </div>
+                  <p className="section-note">
+                    Drag this group on the map to move, or drag the amber handle above it to
+                    rotate.
+                  </p>
 
                   <div className="field-grid-2">
                     <label className="field-label">
@@ -1127,6 +1261,18 @@ export function Sidebar({
                         </span>
                       </div>
                       <span className="list-item-sub tabular">{Math.round(g.bearingDeg)}°</span>
+                      <button
+                        type="button"
+                        className="icon-btn"
+                        aria-label={`Delete ${g.label}`}
+                        title={`Delete ${g.label}`}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onDeleteGroup(g.id);
+                        }}
+                      >
+                        <Trash2 size={13} />
+                      </button>
                     </div>
                   ))}
                 </div>
@@ -1184,6 +1330,18 @@ export function Sidebar({
                         </span>
                       </div>
                       <span className="list-item-sub tabular">{Math.round(r.bearingDeg)}°</span>
+                      <button
+                        type="button"
+                        className="icon-btn"
+                        aria-label={`Delete ${r.label}`}
+                        title={`Delete ${r.label}`}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onDeleteRack(r.id);
+                        }}
+                      >
+                        <Trash2 size={13} />
+                      </button>
                     </div>
                   ))}
                 </div>

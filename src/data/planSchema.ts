@@ -116,7 +116,7 @@ export const MARKER_META: Record<
   },
 };
 
-export const STORAGE_KEY = 'show-site-locator:plan-v2';
+export const STORAGE_KEY = 'show-site-locator:plan-v3';
 
 export function createDefaultPlanState(): SitePlanState {
   const layout = generateStrappedLayout(DEFAULT_STRAPPED_CONFIG);
@@ -130,7 +130,7 @@ export function createDefaultPlanState(): SitePlanState {
     center: [-71.3292, 42.6336],
     centerLocked: false,
     maxShellSize: 4,
-    autoSyncShellSize: false,
+    autoSyncShellSize: true,
     angledEnabled: false,
     aimBearingDeg: 0,
     basemap: 'esri',
@@ -147,7 +147,7 @@ export function createDefaultPlanState(): SitePlanState {
     racks: layout.racks,
     strappedConfig: {
       ...DEFAULT_STRAPPED_CONFIG,
-      counts: { ...DEFAULT_STRAPPED_CONFIG.counts },
+      shellCounts: { ...DEFAULT_STRAPPED_CONFIG.shellCounts },
     },
     arrayConfig: {
       ...DEFAULT_ARRAY_CONFIG,
@@ -230,13 +230,53 @@ export function parsePlanJson(
         : defaults.visibleRings,
     rackGroups: Array.isArray(obj.rackGroups) ? (obj.rackGroups as RackGroup[]) : [],
     racks: obj.racks as MortarRack[],
-    strappedConfig:
-      obj.strappedConfig && typeof obj.strappedConfig === 'object'
-        ? {
-            ...defaults.strappedConfig,
-            ...(obj.strappedConfig as Partial<StrappedLayoutConfig>),
+    strappedConfig: (() => {
+      if (!obj.strappedConfig || typeof obj.strappedConfig !== 'object') {
+        return defaults.strappedConfig;
+      }
+      const rawCfg = obj.strappedConfig as Record<string, unknown>;
+      let shellCounts: Partial<Record<ShellSize, number>> = {
+        ...defaults.strappedConfig.shellCounts,
+      };
+      if (rawCfg.shellCounts && typeof rawCfg.shellCounts === 'object') {
+        shellCounts = rawCfg.shellCounts as Partial<Record<ShellSize, number>>;
+      } else if (rawCfg.counts && typeof rawCfg.counts === 'object') {
+        // Migrate legacy v2 rack counts into shell counts (5 shots/rack <= 6", 1 > 6")
+        const migrated: Partial<Record<ShellSize, number>> = {};
+        for (const [k, v] of Object.entries(rawCfg.counts as Record<string, unknown>)) {
+          const cal = Number(k) as ShellSize;
+          const cnt = typeof v === 'number' && Number.isFinite(v) ? Math.max(0, Math.round(v)) : 0;
+          if (SHELL_SIZES.includes(cal) && cnt > 0) {
+            migrated[cal] = cnt * (cal > 6 ? 1 : 5);
           }
-        : defaults.strappedConfig,
+        }
+        shellCounts = migrated;
+      }
+      return {
+        ...defaults.strappedConfig,
+        strapLengthFt:
+          typeof rawCfg.strapLengthFt === 'number' && Number.isFinite(rawCfg.strapLengthFt)
+            ? rawCfg.strapLengthFt
+            : defaults.strappedConfig.strapLengthFt,
+        groupSpacingFt:
+          typeof rawCfg.groupSpacingFt === 'number' && Number.isFinite(rawCfg.groupSpacingFt)
+            ? rawCfg.groupSpacingFt
+            : defaults.strappedConfig.groupSpacingFt,
+        arrayBearingDeg:
+          typeof rawCfg.arrayBearingDeg === 'number' && Number.isFinite(rawCfg.arrayBearingDeg)
+            ? rawCfg.arrayBearingDeg
+            : defaults.strappedConfig.arrayBearingDeg,
+        tight3In:
+          typeof rawCfg.tight3In === 'boolean'
+            ? rawCfg.tight3In
+            : defaults.strappedConfig.tight3In,
+        customGapIn:
+          typeof rawCfg.customGapIn === 'number' && Number.isFinite(rawCfg.customGapIn)
+            ? rawCfg.customGapIn
+            : undefined,
+        shellCounts,
+      };
+    })(),
     arrayConfig:
       obj.arrayConfig && typeof obj.arrayConfig === 'object'
         ? { ...defaults.arrayConfig, ...(obj.arrayConfig as Partial<RackArrayConfig>) }

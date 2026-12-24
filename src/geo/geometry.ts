@@ -252,8 +252,8 @@ export function rackGroupToGeoJSON(
   const usedHalfFt = groupUsedSpanIn(group.rackCount, group.widthIn, group.gapIn) / 24;
   const halfBoxYFt = Math.max(halfStrapFt, usedHalfFt);
 
-  // Anchor group label cleanly just above the top edge of the strapping box
-  const labelLocalY = halfBoxYFt + 1.1;
+  // Anchor group label cleanly just BELOW the bottom edge so the top stays clear for the rotation handle
+  const labelLocalY = -(halfBoxYFt + 1.1);
   const rad = (group.bearingDeg * Math.PI) / 180;
   const labelLngLat = localFeetToLngLat(
     showCenter,
@@ -328,6 +328,54 @@ export function rackGroupToGeoJSON(
     strapFeatures,
     rackFeatures,
     tubeFeatures,
+  };
+}
+
+export interface GroupRotationHandleGeometry {
+  groupCenterLngLat: [number, number];
+  topEdgeLngLat: [number, number];
+  handleLngLat: [number, number];
+  stemLine: Feature<LineString>;
+}
+
+/**
+ * Computes the on-map rotation handle position 4.5 ft beyond the group's top edge (+local Y),
+ * rotated by group.bearingDeg.
+ */
+export function getGroupRotationHandleGeometry(
+  showCenter: [number, number],
+  group: RackGroup
+): GroupRotationHandleGeometry {
+  const halfBoxYFt = Math.max(
+    group.strapLengthFt / 2,
+    groupUsedSpanIn(group.rackCount, group.widthIn, group.gapIn) / 24
+  );
+  const rad = (group.bearingDeg * Math.PI) / 180;
+  const sin = Math.sin(rad);
+  const cos = Math.cos(rad);
+
+  const groupCenterLngLat = localFeetToLngLat(
+    showCenter,
+    group.offsetEastFt,
+    group.offsetNorthFt
+  );
+  const topEdgeLngLat = localFeetToLngLat(
+    showCenter,
+    group.offsetEastFt + halfBoxYFt * sin,
+    group.offsetNorthFt + halfBoxYFt * cos
+  );
+  const handleDistFt = halfBoxYFt + 4.5;
+  const handleLngLat = localFeetToLngLat(
+    showCenter,
+    group.offsetEastFt + handleDistFt * sin,
+    group.offsetNorthFt + handleDistFt * cos
+  );
+
+  return {
+    groupCenterLngLat,
+    topEdgeLngLat,
+    handleLngLat,
+    stemLine: lineString([topEdgeLngLat, handleLngLat]),
   };
 }
 

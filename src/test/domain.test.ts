@@ -10,11 +10,14 @@ import {
   generateStrappedLayout,
   getRackStats,
   maxRacksOnStrap,
+  nextNonOverlappingGroupOffset,
+  racksNeededForShells,
   validateRackSpacing,
 } from '../data/racks';
 import {
   createAngledFalloutGeometry,
   distanceFeet,
+  getGroupRotationHandleGeometry,
   localFeetToLngLat,
   rackGroupToGeoJSON,
   rackToGeoJSON,
@@ -190,24 +193,95 @@ describe('12 ft wood-strapped rack groups', () => {
     expect(maxRacksOnStrap(9.5, 12, 12)).toBe(7); // 6" (9.5" wide, 12" gap)
   });
 
-  it('splits large counts into full 12 ft groups plus remainder and isolates >6 in. drums', () => {
+  it('converts shell counts into 5-shot racks and spare tube counts', () => {
+    expect(racksNeededForShells(3, 55)).toEqual({
+      shells: 55,
+      racks: 11,
+      capacity: 55,
+      spareTubes: 0,
+      shotsPerRack: 5,
+    });
+    expect(racksNeededForShells(3, 53)).toEqual({
+      shells: 53,
+      racks: 11,
+      capacity: 55,
+      spareTubes: 2,
+      shotsPerRack: 5,
+    });
+    expect(racksNeededForShells(4, 0).racks).toBe(0);
+    expect(racksNeededForShells(8, 6)).toEqual({
+      shells: 6,
+      racks: 6,
+      capacity: 6,
+      spareTubes: 0,
+      shotsPerRack: 1,
+    });
+  });
+
+  it('splits shell counts into full 12 ft groups first plus remainder and isolates >6 in. drums', () => {
     const layout = generateStrappedLayout({
-      counts: { 3: 14, 8: 2 },
+      shellCounts: { 3: 68, 4: 55, 8: 2 },
       strapLengthFt: 12,
       groupSpacingFt: 5,
       arrayBearingDeg: 0,
       tight3In: false,
     });
-    expect(layout.rackGroups).toHaveLength(2);
+    // 68 3" shells -> 14 racks -> 11 + 3
+    // 55 4" shells -> 11 racks -> 9 + 2
+    // 2 8" shells -> 2 standalone drums
+    expect(layout.rackGroups).toHaveLength(4);
     expect(layout.rackGroups[0].rackCount).toBe(11);
     expect(layout.rackGroups[1].rackCount).toBe(3);
+    expect(layout.rackGroups[2].rackCount).toBe(9);
+    expect(layout.rackGroups[3].rackCount).toBe(2);
     expect(layout.racks).toHaveLength(2);
     expect(layout.racks[0].kind).toBe('drum');
 
     const stats = getRackStats(layout.racks, layout.rackGroups);
-    expect(stats.totalGroups).toBe(2);
-    expect(stats.totalRacks).toBe(16);
-    expect(stats.totalShots).toBe(14 * 5 + 2);
+    expect(stats.totalGroups).toBe(4);
+    expect(stats.totalRacks).toBe(27);
+    expect(stats.totalShots).toBe(25 * 5 + 2);
+  });
+
+  it('positions rotation handle north at 0 deg and east at 90 deg, and places new groups without overlap', () => {
+    const g0 = createStrappedGroup(4, { offsetEastFt: 0, offsetNorthFt: 0, bearingDeg: 0 });
+    const h0 = getGroupRotationHandleGeometry(center, g0);
+    expect(h0.handleLngLat[1]).toBeGreaterThan(h0.topEdgeLngLat[1]);
+    expect(Math.abs(h0.handleLngLat[0] - h0.topEdgeLngLat[0])).toBeLessThan(1e-6);
+
+    const g90 = createStrappedGroup(4, { offsetEastFt: 0, offsetNorthFt: 0, bearingDeg: 90 });
+    const h90 = getGroupRotationHandleGeometry(center, g90);
+    expect(h90.handleLngLat[0]).toBeGreaterThan(h90.topEdgeLngLat[0]);
+    expect(Math.abs(h90.handleLngLat[1] - h90.topEdgeLngLat[1])).toBeLessThan(1e-6);
+
+    const nextOffset = nextNonOverlappingGroupOffset([g0], 38, 5);
+    expect(nextOffset.offsetEastFt).toBeGreaterThan(g0.lengthIn / 24 + 5);
+  });
+
+  it('migrates legacy v2 rack counts JSON into shell counts', () => {
+    const legacy = {
+      schemaVersion: 1,
+      siteName: 'Legacy Plan',
+      jurisdiction: 'MA',
+      center: [-71.3, 42.6],
+      maxShellSize: 4,
+      racks: [],
+      rackGroups: [],
+      strappedConfig: {
+        counts: { 3: 11, 4: 9, 8: 2 },
+        strapLengthFt: 12,
+        groupSpacingFt: 5,
+        arrayBearingDeg: 0,
+        tight3In: false,
+      },
+    };
+    const res = parsePlanJson(JSON.stringify(legacy));
+    expect(res.ok).toBe(true);
+    if (res.ok) {
+      expect(res.plan.strappedConfig.shellCounts[3]).toBe(55);
+      expect(res.plan.strappedConfig.shellCounts[4]).toBe(45);
+      expect(res.plan.strappedConfig.shellCounts[8]).toBe(2);
+    }
   });
 
   it('builds 2 exact 12 ft wood strapping rails and 5 tubes per rack', () => {

@@ -34,6 +34,7 @@ import {
   createAngledFalloutGeometry,
   createSafetyCircle,
   distanceFeet,
+  getGroupRotationHandleGeometry,
   lngLatToLocalFeet,
   localFeetToLngLat,
   rackGroupToGeoJSON,
@@ -58,6 +59,7 @@ interface MapCanvasProps {
   onSelectRack: (id: string | null) => void;
   onCenterChange: (lngLat: [number, number]) => void;
   onGroupMove: (id: string, offsetEastFt: number, offsetNorthFt: number) => void;
+  onGroupRotate: (id: string, bearingDeg: number) => void;
   onRackMove: (id: string, offsetEastFt: number, offsetNorthFt: number) => void;
   onDropGroupAt: (lngLat: [number, number], caliber: ShellSize) => void;
   onDropRackAt: (lngLat: [number, number]) => void;
@@ -151,6 +153,7 @@ function ensureOverlayLayers(map: maplibregl.Map) {
     'rack-straps',
     'racks',
     'rack-tubes',
+    'rotate-stem',
     'measurements',
     'measurement-labels',
   ];
@@ -318,13 +321,25 @@ function ensureOverlayLayers(map: maplibregl.Map) {
       layout: {
         'text-field': ['get', 'label'],
         'text-size': 12,
-        'text-anchor': 'bottom',
+        'text-anchor': 'top',
         'text-allow-overlap': true,
       },
       paint: {
         'text-color': '#FDE68A',
         'text-halo-color': '#0F141A',
         'text-halo-width': 2.2,
+      },
+    });
+  }
+  if (!map.getLayer('rotate-stem-line')) {
+    map.addLayer({
+      id: 'rotate-stem-line',
+      type: 'line',
+      source: 'rotate-stem',
+      paint: {
+        'line-color': '#F59E0B',
+        'line-width': 2,
+        'line-dasharray': [2, 2],
       },
     });
   }
@@ -390,6 +405,7 @@ export const MapCanvas = forwardRef<MapCanvasHandle, MapCanvasProps>(function Ma
     onSelectRack,
     onCenterChange,
     onGroupMove,
+    onGroupRotate,
     onRackMove,
     onDropGroupAt,
     onDropRackAt,
@@ -404,6 +420,12 @@ export const MapCanvas = forwardRef<MapCanvasHandle, MapCanvasProps>(function Ma
   const containerRef = useRef<HTMLDivElement>(null);
   const mapRef = useRef<maplibregl.Map | null>(null);
   const centerMarkerRef = useRef<maplibregl.Marker | null>(null);
+  const rotateMarkerRef = useRef<maplibregl.Marker | null>(null);
+  const isRotatingRef = useRef(false);
+  const selectedGroupIdRef = useRef<string | null>(selectedGroupId);
+  const onGroupRotateRef = useRef(onGroupRotate);
+  selectedGroupIdRef.current = selectedGroupId;
+  onGroupRotateRef.current = onGroupRotate;
   const siteMarkersRef = useRef<Map<string, maplibregl.Marker>>(new Map());
   const dragRef = useRef<{
     kind: 'group' | 'rack';
@@ -591,6 +613,19 @@ export const MapCanvas = forwardRef<MapCanvasHandle, MapCanvasProps>(function Ma
     setSourceData(map, 'rack-straps', { type: 'FeatureCollection', features: strapFeatures });
     setSourceData(map, 'racks', { type: 'FeatureCollection', features: rackFeatures });
     setSourceData(map, 'rack-tubes', { type: 'FeatureCollection', features: tubeFeatures });
+
+    const selGroup = selectedGroupId
+      ? p.rackGroups.find((g) => g.id === selectedGroupId) ?? null
+      : null;
+    if (selGroup) {
+      const handleGeom = getGroupRotationHandleGeometry(p.center, selGroup);
+      setSourceData(map, 'rotate-stem', {
+        type: 'FeatureCollection',
+        features: [handleGeom.stemLine],
+      });
+    } else {
+      setSourceData(map, 'rotate-stem', emptyFC());
+    }
 
     // Measurements + live draft
     const lineFeatures: Feature<LineString>[] = [];
@@ -868,6 +903,8 @@ export const MapCanvas = forwardRef<MapCanvasHandle, MapCanvasProps>(function Ma
 
     return () => {
       cMarker.remove();
+      rotateMarkerRef.current?.remove();
+      rotateMarkerRef.current = null;
       siteMarkersRef.current.forEach((m) => m.remove());
       siteMarkersRef.current.clear();
       map.remove();
@@ -945,6 +982,66 @@ export const MapCanvas = forwardRef<MapCanvasHandle, MapCanvasProps>(function Ma
     selectedRackId,
     draftMeasurePoints,
   ]);
+
+  // Sync on-map rotation handle for the selected 12 ft strapped group
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map) return;
+
+    const selGroup = selectedGroupId
+      ? plan.rackGroups.find((g) => g.id === selectedGroupId) ?? null
+      : null;
+
+    if (!selGroup || mode.kind !== 'pan') {
+      if (rotateMarkerRef.current) {
+        rotateMarkerRef.current.remove();
+        rotateMarkerRef.current = null;
+      }
+      setSourceData(map, 'rotate-stem', emptyFC());
+      return;
+    }
+
+    const handleGeom = getGroupRotationHandleGeometry(plan.center, selGroup);
+    if (!rotateMarkerRef.current) {
+      const el = document.createElement('div');
+      el.className = 'rotate-handle-pin';
+      el.title = 'Drag to rotate group';
+      el.innerHTML =
+        '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/></svg>';
+      const rm = new maplibregl.Marker({ element: el, draggable: true })
+        .setLngLat(handleGeom.handleLngLat)
+        .addTo(map);
+
+      rm.on('dragstart', () => {
+        isRotatingRef.current = true;
+      });
+      rm.on('drag', () => {
+        const gid = selectedGroupIdRef.current;
+        if (!gid) return;
+        const p = latestPlanRef.current;
+        const grp = p.rackGroups.find((g) => g.id === gid);
+        if (!grp) return;
+        const centerLL = localFeetToLngLat(p.center, grp.offsetEastFt, grp.offsetNorthFt);
+        const ll = rm.getLngLat();
+        const rawBearing = bearingDegrees(centerLL, [ll.lng, ll.lat]);
+        const nextBearing = ((Math.round(rawBearing) % 360) + 360) % 360;
+        onGroupRotateRef.current(gid, nextBearing);
+      });
+      rm.on('dragend', () => {
+        isRotatingRef.current = false;
+        const gid = selectedGroupIdRef.current;
+        if (!gid) return;
+        const p = latestPlanRef.current;
+        const grp = p.rackGroups.find((g) => g.id === gid);
+        if (!grp) return;
+        const snapped = getGroupRotationHandleGeometry(p.center, grp);
+        rm.setLngLat(snapped.handleLngLat);
+      });
+      rotateMarkerRef.current = rm;
+    } else if (!isRotatingRef.current) {
+      rotateMarkerRef.current.setLngLat(handleGeom.handleLngLat);
+    }
+  }, [plan.center, plan.rackGroups, selectedGroupId, mode.kind]);
 
   // Sync draggable site exposure markers
   useEffect(() => {

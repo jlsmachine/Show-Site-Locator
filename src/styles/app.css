@@ -804,6 +804,71 @@ textarea:focus-visible {
   white-space: nowrap;
 }
 
+.rotate-handle-pin {
+  width: 26px;
+  height: 26px;
+  border-radius: 50%;
+  border: 2px solid var(--accent);
+  background: var(--bg-panel-solid);
+  color: #fde68a;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.6);
+  cursor: grab;
+  transition: transform 120ms var(--ease-out), border-color 120ms var(--ease-out);
+}
+
+.rotate-handle-pin:hover {
+  border-color: #ffffff;
+  transform: scale(1.08);
+}
+
+.rotate-handle-pin:active {
+  cursor: grabbing;
+}
+
+.quick-rotate-row {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 6px;
+}
+
+.shell-row {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 7px 8px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-surface);
+}
+
+.shell-row-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.shell-count-input {
+  width: 64px;
+  height: 30px;
+  padding: 0 6px;
+  text-align: right;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-input);
+  color: var(--text-primary);
+  font-variant-numeric: tabular-nums;
+}
+
+.shell-row-meta {
+  font-size: 12px;
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+  padding-left: 18px;
+}
+
 /* Checklist details */
 .checklist-item {
   padding: 8px 10px;
