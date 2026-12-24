@@ -2,9 +2,13 @@ import type { BasemapId } from './basemaps';
 import type { Jurisdiction, ShellSize } from './regulations';
 import {
   DEFAULT_ARRAY_CONFIG,
-  generateRackArray,
+  DEFAULT_STRAPPED_CONFIG,
+  expandGroupToRacks,
+  generateStrappedLayout,
   type MortarRack,
   type RackArrayConfig,
+  type RackGroup,
+  type StrappedLayoutConfig,
 } from './racks';
 import { SHELL_SIZES } from './regulations';
 
@@ -54,10 +58,20 @@ export interface SitePlanState {
   basemap: BasemapId;
   showLabelsOverlay: boolean;
   visibleRings: VisibleRings;
+  /** Wood-strapped side-by-side mortar rack groups (default 12 ft strapping). */
+  rackGroups: RackGroup[];
+  /** Standalone / ungrouped racks and >6 in. sand drums. */
   racks: MortarRack[];
+  strappedConfig: StrappedLayoutConfig;
   arrayConfig: RackArrayConfig;
   markers: SiteMarker[];
   measurements: MeasurementSegment[];
+}
+
+export function getAllEffectiveRacks(
+  plan: Pick<SitePlanState, 'rackGroups' | 'racks'>
+): MortarRack[] {
+  return [...plan.rackGroups.flatMap(expandGroupToRacks), ...plan.racks];
 }
 
 export const MARKER_META: Record<
@@ -102,10 +116,10 @@ export const MARKER_META: Record<
   },
 };
 
-export const STORAGE_KEY = 'show-site-locator:plan-v1';
+export const STORAGE_KEY = 'show-site-locator:plan-v2';
 
-// Default center: open field / park near Lowell / Chelmsford MA border region
 export function createDefaultPlanState(): SitePlanState {
+  const layout = generateStrappedLayout(DEFAULT_STRAPPED_CONFIG);
   return {
     schemaVersion: 1,
     siteName: 'Sample Display Site',
@@ -129,7 +143,12 @@ export function createDefaultPlanState(): SitePlanState {
       nhTents: false,
       overheadCluster: true,
     },
-    racks: generateRackArray(DEFAULT_ARRAY_CONFIG),
+    rackGroups: layout.rackGroups,
+    racks: layout.racks,
+    strappedConfig: {
+      ...DEFAULT_STRAPPED_CONFIG,
+      counts: { ...DEFAULT_STRAPPED_CONFIG.counts },
+    },
     arrayConfig: {
       ...DEFAULT_ARRAY_CONFIG,
       counts: { ...DEFAULT_ARRAY_CONFIG.counts },
@@ -209,7 +228,15 @@ export function parsePlanJson(
       obj.visibleRings && typeof obj.visibleRings === 'object'
         ? { ...defaults.visibleRings, ...(obj.visibleRings as Partial<VisibleRings>) }
         : defaults.visibleRings,
+    rackGroups: Array.isArray(obj.rackGroups) ? (obj.rackGroups as RackGroup[]) : [],
     racks: obj.racks as MortarRack[],
+    strappedConfig:
+      obj.strappedConfig && typeof obj.strappedConfig === 'object'
+        ? {
+            ...defaults.strappedConfig,
+            ...(obj.strappedConfig as Partial<StrappedLayoutConfig>),
+          }
+        : defaults.strappedConfig,
     arrayConfig:
       obj.arrayConfig && typeof obj.arrayConfig === 'object'
         ? { ...defaults.arrayConfig, ...(obj.arrayConfig as Partial<RackArrayConfig>) }

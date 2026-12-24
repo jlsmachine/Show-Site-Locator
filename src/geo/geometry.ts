@@ -3,7 +3,13 @@ import turfDistance from '@turf/distance';
 import turfBearing from '@turf/bearing';
 import { point as turfPoint, lineString, polygon } from '@turf/helpers';
 import type { Feature, LineString, Polygon } from 'geojson';
-import type { MortarRack } from '../data/racks';
+import {
+  STRAP_WIDTH_IN,
+  expandGroupToRacks,
+  groupUsedSpanIn,
+  type MortarRack,
+  type RackGroup,
+} from '../data/racks';
 
 export const FT_TO_M = 0.3048;
 export const IN_TO_FT = 1 / 12;
@@ -162,6 +168,7 @@ export function rackToGeoJSON(
     caliber: rack.caliber,
     kind: rack.kind,
     shots: rack.shots,
+    ...(rack.groupId ? { groupId: rack.groupId } : {}),
   });
 
   // Evenly space mortar tubes along the long axis inside the rack
@@ -178,7 +185,11 @@ export function rackToGeoJSON(
     const northFt = rack.offsetNorthFt - lx * sin;
     const tubeCenter = localFeetToLngLat(showCenter, eastFt, northFt);
     const tube = createSafetyCircle(tubeCenter, Math.max(0.05, tubeRadiusFt), 14);
-    tube.properties = { rackId: rack.id, caliber: rack.caliber };
+    tube.properties = {
+      rackId: rack.id,
+      caliber: rack.caliber,
+      ...(rack.groupId ? { groupId: rack.groupId } : {}),
+    };
     tubeFeatures.push(tube);
   }
 
@@ -186,6 +197,137 @@ export function rackToGeoJSON(
     footprintFeature,
     tubeFeatures,
     centerLngLat,
+  };
+}
+
+export interface RackGroupGeoJSONBundle {
+  groupBoxFeature: Feature<Polygon>;
+  strapFeatures: Feature<Polygon>[];
+  rackFeatures: Feature<Polygon>[];
+  tubeFeatures: Feature<Polygon>[];
+}
+
+function buildOrientedRectPolygon(
+  showCenter: [number, number],
+  originEastFt: number,
+  originNorthFt: number,
+  bearingDeg: number,
+  minXFt: number,
+  maxXFt: number,
+  minYFt: number,
+  maxYFt: number,
+  properties: Record<string, unknown>
+): Feature<Polygon> {
+  const rad = (bearingDeg * Math.PI) / 180;
+  const cos = Math.cos(rad);
+  const sin = Math.sin(rad);
+
+  const corners: [number, number][] = [
+    [minXFt, minYFt],
+    [maxXFt, minYFt],
+    [maxXFt, maxYFt],
+    [minXFt, maxYFt],
+    [minXFt, minYFt],
+  ];
+
+  const ring = corners.map(([lx, ly]) => {
+    const eastFt = originEastFt + lx * cos + ly * sin;
+    const northFt = originNorthFt - lx * sin + ly * cos;
+    return localFeetToLngLat(showCenter, eastFt, northFt);
+  });
+
+  return polygon([ring], properties);
+}
+
+/**
+ * Generates oriented GeoJSON features for a side-by-side wood-strapped rack group:
+ * bounding hit box, two 12 ft wood strapping rails, all parallel 5-shot racks, and mortar tubes.
+ */
+export function rackGroupToGeoJSON(
+  showCenter: [number, number],
+  group: RackGroup
+): RackGroupGeoJSONBundle {
+  const halfRackLenFt = (group.lengthIn / 2) * IN_TO_FT;
+  const halfStrapFt = group.strapLengthFt / 2;
+  const usedHalfFt = groupUsedSpanIn(group.rackCount, group.widthIn, group.gapIn) / 24;
+  const halfBoxYFt = Math.max(halfStrapFt, usedHalfFt);
+
+  // Anchor group label cleanly just above the top edge of the strapping box
+  const labelLocalY = halfBoxYFt + 1.1;
+  const rad = (group.bearingDeg * Math.PI) / 180;
+  const labelLngLat = localFeetToLngLat(
+    showCenter,
+    group.offsetEastFt + labelLocalY * Math.sin(rad),
+    group.offsetNorthFt + labelLocalY * Math.cos(rad)
+  );
+
+  const groupBoxFeature = buildOrientedRectPolygon(
+    showCenter,
+    group.offsetEastFt,
+    group.offsetNorthFt,
+    group.bearingDeg,
+    -halfRackLenFt,
+    halfRackLenFt,
+    -halfBoxYFt,
+    halfBoxYFt,
+    {
+      groupId: group.id,
+      label: group.label,
+      displayLabel: `${group.label} (${group.rackCount}x ${group.caliber}" · ${group.strapLengthFt} ft)`,
+      labelLngLat,
+      caliber: group.caliber,
+      rackCount: group.rackCount,
+      strapLengthFt: group.strapLengthFt,
+    }
+  );
+
+  // Two nominal 1x4 wood strapping boards along left & right ends of the parallel racks
+  const strapW = STRAP_WIDTH_IN * IN_TO_FT;
+  const leftMinX = -halfRackLenFt;
+  const leftMaxX = Math.min(0, leftMinX + strapW);
+  const rightMaxX = halfRackLenFt;
+  const rightMinX = Math.max(0, rightMaxX - strapW);
+
+  const strapFeatures: Feature<Polygon>[] = [
+    buildOrientedRectPolygon(
+      showCenter,
+      group.offsetEastFt,
+      group.offsetNorthFt,
+      group.bearingDeg,
+      leftMinX,
+      leftMaxX,
+      -halfStrapFt,
+      halfStrapFt,
+      { groupId: group.id, side: 'left' }
+    ),
+    buildOrientedRectPolygon(
+      showCenter,
+      group.offsetEastFt,
+      group.offsetNorthFt,
+      group.bearingDeg,
+      rightMinX,
+      rightMaxX,
+      -halfStrapFt,
+      halfStrapFt,
+      { groupId: group.id, side: 'right' }
+    ),
+  ];
+
+  const expanded = expandGroupToRacks(group);
+  const rackFeatures: Feature<Polygon>[] = [];
+  const tubeFeatures: Feature<Polygon>[] = [];
+
+  for (const r of expanded) {
+    const bundle = rackToGeoJSON(showCenter, r);
+    rackFeatures.push(bundle.footprintFeature);
+    tubeFeatures.push(...bundle.tubeFeatures);
+  }
+
+  return {
+    groupBoxFeature,
+    strapFeatures,
+    rackFeatures,
+    tubeFeatures,
   };
 }
 

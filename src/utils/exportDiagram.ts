@@ -1,6 +1,5 @@
 import { jsPDF } from 'jspdf';
-import type { SitePlanState } from '../data/planSchema';
-import { MARKER_META } from '../data/planSchema';
+import { getAllEffectiveRacks, MARKER_META, type SitePlanState } from '../data/planSchema';
 import {
   JURISDICTION_INFO,
   formatShellSize,
@@ -107,7 +106,7 @@ export async function exportPngDiagram(
 ): Promise<void> {
   const distances = getSafetyDistances(plan.jurisdiction, plan.maxShellSize);
   const info = JURISDICTION_INFO[plan.jurisdiction];
-  const stats = getRackStats(plan.racks);
+  const stats = getRackStats(plan.racks, plan.rackGroups);
   const mapImg = await loadImage(snap.dataUrl);
 
   const headerH = 88;
@@ -233,7 +232,7 @@ export async function exportPngDiagram(
   ctx.fillStyle = '#94A3B8';
   ctx.font = '400 13px Inter, system-ui, sans-serif';
   ctx.fillText(
-    `Racks: ${stats.totalRacks} (${stats.totalShots} shots)  |  Planning reference only. Final site approval rests with the local AHJ / Fire Chief / State Fire Marshal.`,
+    `Groups: ${stats.totalGroups}  |  Racks: ${stats.totalRacks} (${stats.totalShots} shots)  |  Planning reference only. Final site approval rests with the local AHJ / Fire Chief / State Fire Marshal.`,
     24,
     headerH + mapDrawH + 54
   );
@@ -253,8 +252,9 @@ export async function exportPdfDiagram(
 ): Promise<void> {
   const distances = getSafetyDistances(plan.jurisdiction, plan.maxShellSize);
   const info = JURISDICTION_INFO[plan.jurisdiction];
-  const stats = getRackStats(plan.racks);
-  const spacingIssues = validateRackSpacing(plan.racks, plan.jurisdiction);
+  const stats = getRackStats(plan.racks, plan.rackGroups);
+  const spacingIssues = validateRackSpacing(plan.racks, plan.jurisdiction, plan.rackGroups);
+  const effectiveRacks = getAllEffectiveRacks(plan);
 
   const doc = new jsPDF({
     orientation: 'landscape',
@@ -297,7 +297,7 @@ export async function exportPdfDiagram(
   );
   doc.setTextColor(180, 194, 210);
   doc.text(
-    `Racks: ${stats.totalRacks} (${stats.totalShots} shots)`,
+    `Groups: ${stats.totalGroups}  |  Racks: ${stats.totalRacks} (${stats.totalShots} shots)`,
     pageW - margin,
     0.64,
     { align: 'right' }
@@ -400,41 +400,60 @@ export async function exportPdfDiagram(
   const colLeftW = 4.95;
   const colRightX = margin + colLeftW + 0.3;
 
-  // Left column: Rack Schedule
+  // Left column: Strapped Groups & Standalone Rack Schedule
   doc.setTextColor(15, 23, 42);
   doc.setFont('helvetica', 'bold');
   doc.setFontSize(11);
-  doc.text('Mortar Rack Schedule', margin, y);
+  doc.text('Mortar Rack Groups & Standalone Racks', margin, y);
   y += 0.2;
 
-  doc.setFontSize(8.5);
+  doc.setFontSize(8.2);
   doc.setFillColor(226, 232, 240);
   doc.rect(margin, y - 0.12, colLeftW, 0.22, 'F');
   doc.text('Label', margin + 0.06, y + 0.03);
   doc.text('Caliber', margin + 1.0, y + 0.03);
-  doc.text('Type / Shots', margin + 1.7, y + 0.03);
-  doc.text('Size (in.)', margin + 2.85, y + 0.03);
+  doc.text('Config / Shots', margin + 1.65, y + 0.03);
+  doc.text('Strap / Gap', margin + 2.8, y + 0.03);
   doc.text('Offset (E, N ft)', margin + 3.7, y + 0.03);
   y += 0.22;
 
   doc.setFont('helvetica', 'normal');
-  const maxRacksShown = Math.min(plan.racks.length, 16);
-  for (let i = 0; i < maxRacksShown; i++) {
+  let rowIdx = 0;
+  for (const g of plan.rackGroups.slice(0, 10)) {
+    if (rowIdx % 2 === 1) {
+      doc.setFillColor(248, 250, 252);
+      doc.rect(margin, y - 0.12, colLeftW, 0.2, 'F');
+    }
+    doc.text(g.label, margin + 0.06, y + 0.02);
+    doc.text(formatShellSize(g.caliber), margin + 1.0, y + 0.02);
+    doc.text(`${g.rackCount}x5 (${g.rackCount * g.shotsPerRack})`, margin + 1.65, y + 0.02);
+    doc.text(`${g.strapLengthFt} ft / ${g.gapIn}"`, margin + 2.8, y + 0.02);
+    doc.text(`${g.offsetEastFt.toFixed(1)}, ${g.offsetNorthFt.toFixed(1)}`, margin + 3.7, y + 0.02);
+    y += 0.2;
+    rowIdx++;
+  }
+  const maxStandaloneShown = Math.min(plan.racks.length, Math.max(4, 14 - rowIdx));
+  for (let i = 0; i < maxStandaloneShown; i++) {
     const r = plan.racks[i];
-    if (i % 2 === 1) {
+    if (rowIdx % 2 === 1) {
       doc.setFillColor(248, 250, 252);
       doc.rect(margin, y - 0.12, colLeftW, 0.2, 'F');
     }
     doc.text(r.label, margin + 0.06, y + 0.02);
     doc.text(formatShellSize(r.caliber), margin + 1.0, y + 0.02);
-    doc.text(`${r.kind === 'drum' ? 'Drum' : 'Rack'} (${r.shots})`, margin + 1.7, y + 0.02);
-    doc.text(`${r.lengthIn} x ${r.widthIn}`, margin + 2.85, y + 0.02);
+    doc.text(`${r.kind === 'drum' ? 'Drum' : 'Rack'} (${r.shots})`, margin + 1.65, y + 0.02);
+    doc.text(`${r.lengthIn} x ${r.widthIn}"`, margin + 2.8, y + 0.02);
     doc.text(`${r.offsetEastFt.toFixed(1)}, ${r.offsetNorthFt.toFixed(1)}`, margin + 3.7, y + 0.02);
     y += 0.2;
+    rowIdx++;
   }
-  if (plan.racks.length > maxRacksShown) {
+  if (plan.racks.length > maxStandaloneShown) {
     doc.setTextColor(100, 116, 139);
-    doc.text(`+ ${plan.racks.length - maxRacksShown} additional racks (see saved JSON plan).`, margin + 0.06, y + 0.04);
+    doc.text(
+      `+ ${plan.racks.length - maxStandaloneShown} additional standalone racks (see saved JSON plan).`,
+      margin + 0.06,
+      y + 0.04
+    );
     y += 0.22;
     doc.setTextColor(15, 23, 42);
   }
@@ -475,7 +494,7 @@ export async function exportPdfDiagram(
     y += 0.22;
   } else {
     for (const m of plan.markers.slice(0, 10)) {
-      const dFt = distanceToNearestRackFt(plan.center, plan.racks, m.lngLat);
+      const dFt = distanceToNearestRackFt(plan.center, effectiveRacks, m.lngLat);
       let req = 0;
       if (m.type === 'firing-panel') req = distances.firingPanelMinFt;
       if (m.type === 'ready-box') req = distances.readyBoxMinFt;

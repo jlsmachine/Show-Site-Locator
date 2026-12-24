@@ -11,12 +11,16 @@ import {
   type SitePlanState,
 } from './data/planSchema';
 import {
+  createGroupId,
   createRackId,
-  generateRackArray,
+  createStrappedGroup,
+  expandGroupToRacks,
+  generateStrappedLayout,
   getRackPreset,
   getRackStats,
   type MortarRack,
-  type RackArrayConfig,
+  type RackGroup,
+  type StrappedLayoutConfig,
 } from './data/racks';
 import {
   guessJurisdictionFromCoords,
@@ -32,10 +36,11 @@ import { TopBar, type InteractionMode } from './components/TopBar';
 export function App() {
   const [plan, setPlan] = useState<SitePlanState>(() => loadPlanFromStorage());
   const [tab, setTab] = useState<SidebarTab>('site');
-  const [sidebarOpen, setSidebarOpen] = useState(
-    () => (typeof window === 'undefined' ? true : window.innerWidth > 960)
+  const [sidebarOpen, setSidebarOpen] = useState(() =>
+    typeof window === 'undefined' ? true : window.innerWidth > 960
   );
   const [mode, setMode] = useState<InteractionMode>({ kind: 'pan' });
+  const [selectedGroupId, setSelectedGroupId] = useState<string | null>(null);
   const [selectedRackId, setSelectedRackId] = useState<string | null>(null);
   const [exportMessage, setExportMessage] = useState<string | null>(null);
   const [exportBusy, setExportBusy] = useState(false);
@@ -46,21 +51,18 @@ export function App() {
     savePlanToStorage(plan);
   }, [plan]);
 
-  const updatePlan = useCallback(
-    (updater: (prev: SitePlanState) => SitePlanState) => {
-      setPlan((prev) => {
-        const next = updater(prev);
-        if (next.autoSyncShellSize) {
-          const largest = getRackStats(next.racks).largestCaliber;
-          if (largest && largest !== next.maxShellSize) {
-            return { ...next, maxShellSize: largest };
-          }
+  const updatePlan = useCallback((updater: (prev: SitePlanState) => SitePlanState) => {
+    setPlan((prev) => {
+      const next = updater(prev);
+      if (next.autoSyncShellSize) {
+        const largest = getRackStats(next.racks, next.rackGroups).largestCaliber;
+        if (largest && largest !== next.maxShellSize) {
+          return { ...next, maxShellSize: largest };
         }
-        return next;
-      });
-    },
-    []
-  );
+      }
+      return next;
+    });
+  }, []);
 
   const handleSelectLocation = useCallback(
     (lngLat: [number, number], label?: string) => {
@@ -84,15 +86,134 @@ export function App() {
     [updatePlan]
   );
 
-  const handleGenerateArray = useCallback(
-    (config: RackArrayConfig) => {
-      const newRacks = generateRackArray(config);
+  const handleGenerateStrappedLayout = useCallback(
+    (config: StrappedLayoutConfig) => {
+      const layout = generateStrappedLayout(config);
       updatePlan((prev) => ({
         ...prev,
-        arrayConfig: config,
-        racks: newRacks,
+        strappedConfig: config,
+        rackGroups: layout.rackGroups,
+        racks: layout.racks,
       }));
-      setSelectedRackId(newRacks[0]?.id ?? null);
+      setSelectedGroupId(layout.rackGroups[0]?.id ?? null);
+      setSelectedRackId(null);
+    },
+    [updatePlan]
+  );
+
+  const handleAddGroupNearCenter = useCallback(
+    (caliber: ShellSize) => {
+      updatePlan((prev) => {
+        const existingCount = prev.rackGroups.filter((g) => g.caliber === caliber).length;
+        const offsetEastFt = Number((prev.rackGroups.length * 6 - 3).toFixed(2));
+        const newGroup = createStrappedGroup(caliber, {
+          label: `${caliber}" G${existingCount + 1}`,
+          strapLengthFt: prev.strappedConfig.strapLengthFt,
+          bearingDeg: prev.strappedConfig.arrayBearingDeg,
+          tight3In: prev.strappedConfig.tight3In,
+          offsetEastFt,
+          offsetNorthFt: 0,
+        });
+        setSelectedGroupId(newGroup.id);
+        setSelectedRackId(null);
+        return { ...prev, rackGroups: [...prev.rackGroups, newGroup] };
+      });
+    },
+    [updatePlan]
+  );
+
+  const handleDropGroupAt = useCallback(
+    (lngLat: [number, number], caliber: ShellSize) => {
+      updatePlan((prev) => {
+        const existingCount = prev.rackGroups.filter((g) => g.caliber === caliber).length;
+        const offset = lngLatToLocalFeet(prev.center, lngLat);
+        const newGroup = createStrappedGroup(caliber, {
+          label: `${caliber}" G${existingCount + 1}`,
+          strapLengthFt: prev.strappedConfig.strapLengthFt,
+          bearingDeg: prev.strappedConfig.arrayBearingDeg,
+          tight3In: prev.strappedConfig.tight3In,
+          offsetEastFt: Number(offset.eastFt.toFixed(2)),
+          offsetNorthFt: Number(offset.northFt.toFixed(2)),
+        });
+        setSelectedGroupId(newGroup.id);
+        setSelectedRackId(null);
+        setTab('racks');
+        return { ...prev, rackGroups: [...prev.rackGroups, newGroup] };
+      });
+    },
+    [updatePlan]
+  );
+
+  const handleUpdateGroup = useCallback(
+    (id: string, patch: Partial<RackGroup>) => {
+      updatePlan((prev) => ({
+        ...prev,
+        rackGroups: prev.rackGroups.map((g) => (g.id === id ? { ...g, ...patch } : g)),
+      }));
+    },
+    [updatePlan]
+  );
+
+  const handleGroupMove = useCallback(
+    (id: string, offsetEastFt: number, offsetNorthFt: number) => {
+      updatePlan((prev) => ({
+        ...prev,
+        rackGroups: prev.rackGroups.map((g) =>
+          g.id === id ? { ...g, offsetEastFt, offsetNorthFt } : g
+        ),
+      }));
+    },
+    [updatePlan]
+  );
+
+  const handleDuplicateGroup = useCallback(
+    (id: string) => {
+      updatePlan((prev) => {
+        const orig = prev.rackGroups.find((g) => g.id === id);
+        if (!orig) return prev;
+        const copy: RackGroup = {
+          ...orig,
+          id: createGroupId(),
+          label: `${orig.label}-copy`,
+          offsetEastFt: Number((orig.offsetEastFt + orig.lengthIn / 12 + 5).toFixed(2)),
+        };
+        setSelectedGroupId(copy.id);
+        setSelectedRackId(null);
+        return { ...prev, rackGroups: [...prev.rackGroups, copy] };
+      });
+    },
+    [updatePlan]
+  );
+
+  const handleUngroup = useCallback(
+    (id: string) => {
+      updatePlan((prev) => {
+        const target = prev.rackGroups.find((g) => g.id === id);
+        if (!target) return prev;
+        const freed = expandGroupToRacks(target).map((r) => ({
+          ...r,
+          id: createRackId(),
+          groupId: undefined,
+        }));
+        setSelectedGroupId(null);
+        setSelectedRackId(freed[0]?.id ?? null);
+        return {
+          ...prev,
+          rackGroups: prev.rackGroups.filter((g) => g.id !== id),
+          racks: [...prev.racks, ...freed],
+        };
+      });
+    },
+    [updatePlan]
+  );
+
+  const handleDeleteGroup = useCallback(
+    (id: string) => {
+      updatePlan((prev) => ({
+        ...prev,
+        rackGroups: prev.rackGroups.filter((g) => g.id !== id),
+      }));
+      setSelectedGroupId((curr) => (curr === id ? null : curr));
     },
     [updatePlan]
   );
@@ -112,8 +233,8 @@ export function App() {
   const handleDropRackAt = useCallback(
     (lngLat: [number, number]) => {
       updatePlan((prev) => {
-        const cal: ShellSize = prev.maxShellSize <= 6 ? prev.maxShellSize : 4;
-        const preset = getRackPreset(cal, prev.arrayConfig.tight3In);
+        const cal: ShellSize = prev.maxShellSize <= 6 ? prev.maxShellSize : 8;
+        const preset = getRackPreset(cal, prev.strappedConfig.tight3In);
         const offset = lngLatToLocalFeet(prev.center, lngLat);
         const newRack: MortarRack = {
           id: createRackId(),
@@ -125,8 +246,9 @@ export function App() {
           widthIn: preset.widthIn,
           offsetEastFt: Number(offset.eastFt.toFixed(2)),
           offsetNorthFt: Number(offset.northFt.toFixed(2)),
-          bearingDeg: prev.arrayConfig.arrayBearingDeg,
+          bearingDeg: prev.strappedConfig.arrayBearingDeg,
         };
+        setSelectedGroupId(null);
         setSelectedRackId(newRack.id);
         setTab('racks');
         return { ...prev, racks: [...prev.racks, newRack] };
@@ -155,7 +277,6 @@ export function App() {
           id: createRackId(),
           label: `${orig.label}-copy`,
           offsetEastFt: Number((orig.offsetEastFt + 4).toFixed(2)),
-          offsetNorthFt: Number(orig.offsetNorthFt.toFixed(2)),
         };
         setSelectedRackId(copy.id);
         return { ...prev, racks: [...prev.racks, copy] };
@@ -261,9 +382,20 @@ export function App() {
     updatePlan((prev) => ({ ...prev, measurements: [] }));
   }, [updatePlan]);
 
+  const handleSelectGroup = useCallback((id: string | null) => {
+    setSelectedGroupId(id);
+    if (id) {
+      setSelectedRackId(null);
+      setTab('racks');
+    }
+  }, []);
+
   const handleSelectRack = useCallback((id: string | null) => {
     setSelectedRackId(id);
-    if (id) setTab('racks');
+    if (id) {
+      setSelectedGroupId(null);
+      setTab('racks');
+    }
   }, []);
 
   const handleSwitchJurisdiction = useCallback(
@@ -283,9 +415,7 @@ export function App() {
       setExportMessage('PNG site diagram downloaded.');
     } catch (err) {
       setExportMessage(
-        err instanceof Error
-          ? `PNG export failed: ${err.message}`
-          : 'PNG export failed.'
+        err instanceof Error ? `PNG export failed: ${err.message}` : 'PNG export failed.'
       );
     } finally {
       setExportBusy(false);
@@ -302,9 +432,7 @@ export function App() {
       setExportMessage('2-page permit PDF packet downloaded.');
     } catch (err) {
       setExportMessage(
-        err instanceof Error
-          ? `PDF export failed: ${err.message}`
-          : 'PDF export failed.'
+        err instanceof Error ? `PDF export failed: ${err.message}` : 'PDF export failed.'
       );
     } finally {
       setExportBusy(false);
@@ -339,6 +467,7 @@ export function App() {
         return;
       }
       setPlan(res.plan);
+      setSelectedGroupId(null);
       setSelectedRackId(null);
       setExportMessage(`Loaded plan "${res.plan.siteName}".`);
       mapRef.current?.flyTo(res.plan.center, 16.5);
@@ -349,6 +478,7 @@ export function App() {
   const handleResetPlan = useCallback(() => {
     const fresh = createDefaultPlanState();
     setPlan(fresh);
+    setSelectedGroupId(null);
     setSelectedRackId(null);
     setExportMessage('Reset to default site.');
     mapRef.current?.flyTo(fresh.center, 16.5);
@@ -379,10 +509,14 @@ export function App() {
           ref={mapRef}
           plan={plan}
           mode={mode}
+          selectedGroupId={selectedGroupId}
           selectedRackId={selectedRackId}
+          onSelectGroup={handleSelectGroup}
           onSelectRack={handleSelectRack}
           onCenterChange={handleCenterChange}
+          onGroupMove={handleGroupMove}
           onRackMove={handleRackMove}
+          onDropGroupAt={handleDropGroupAt}
           onDropRackAt={handleDropRackAt}
           onDropMarkerAt={handleDropMarkerAt}
           onMarkerMove={handleMarkerMove}
@@ -399,10 +533,17 @@ export function App() {
         open={sidebarOpen}
         mode={mode}
         onModeChange={setMode}
+        selectedGroupId={selectedGroupId}
         selectedRackId={selectedRackId}
+        onSelectGroup={setSelectedGroupId}
         onSelectRack={setSelectedRackId}
         onUpdatePlan={updatePlan}
-        onGenerateArray={handleGenerateArray}
+        onGenerateStrappedLayout={handleGenerateStrappedLayout}
+        onAddGroupNearCenter={handleAddGroupNearCenter}
+        onUpdateGroup={handleUpdateGroup}
+        onDuplicateGroup={handleDuplicateGroup}
+        onUngroup={handleUngroup}
+        onDeleteGroup={handleDeleteGroup}
         onUpdateRack={handleUpdateRack}
         onDuplicateRack={handleDuplicateRack}
         onDeleteRack={handleDeleteRack}

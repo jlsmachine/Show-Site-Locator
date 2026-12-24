@@ -5,14 +5,18 @@ import {
   parallelRackMinSpacingIn,
 } from '../data/regulations';
 import {
+  createStrappedGroup,
   generateRackArray,
+  generateStrappedLayout,
   getRackStats,
+  maxRacksOnStrap,
   validateRackSpacing,
 } from '../data/racks';
 import {
   createAngledFalloutGeometry,
   distanceFeet,
   localFeetToLngLat,
+  rackGroupToGeoJSON,
   rackToGeoJSON,
 } from '../geo/geometry';
 import {
@@ -173,5 +177,62 @@ describe('Plan schema serialization', () => {
 
     const wrongVersion = parsePlanJson(JSON.stringify({ schemaVersion: 99 }));
     expect(wrongVersion.ok).toBe(false);
+  });
+});
+
+describe('12 ft wood-strapped rack groups', () => {
+  const center: [number, number] = [-71.3292, 42.6336];
+
+  it('auto-calculates max racks fitting on a 12 ft strap at 2x ID default gap', () => {
+    expect(maxRacksOnStrap(7, 6, 12)).toBe(11); // 3" spaced (7" wide, 6" gap)
+    expect(maxRacksOnStrap(8, 8, 12)).toBe(9);  // 4" (8" wide, 8" gap)
+    expect(maxRacksOnStrap(8.5, 10, 12)).toBe(8); // 5" (8.5" wide, 10" gap)
+    expect(maxRacksOnStrap(9.5, 12, 12)).toBe(7); // 6" (9.5" wide, 12" gap)
+  });
+
+  it('splits large counts into full 12 ft groups plus remainder and isolates >6 in. drums', () => {
+    const layout = generateStrappedLayout({
+      counts: { 3: 14, 8: 2 },
+      strapLengthFt: 12,
+      groupSpacingFt: 5,
+      arrayBearingDeg: 0,
+      tight3In: false,
+    });
+    expect(layout.rackGroups).toHaveLength(2);
+    expect(layout.rackGroups[0].rackCount).toBe(11);
+    expect(layout.rackGroups[1].rackCount).toBe(3);
+    expect(layout.racks).toHaveLength(2);
+    expect(layout.racks[0].kind).toBe('drum');
+
+    const stats = getRackStats(layout.racks, layout.rackGroups);
+    expect(stats.totalGroups).toBe(2);
+    expect(stats.totalRacks).toBe(16);
+    expect(stats.totalShots).toBe(14 * 5 + 2);
+  });
+
+  it('builds 2 exact 12 ft wood strapping rails and 5 tubes per rack', () => {
+    const group = createStrappedGroup(4, { offsetEastFt: 0, offsetNorthFt: 0, bearingDeg: 0 });
+    expect(group.rackCount).toBe(9);
+
+    const bundle = rackGroupToGeoJSON(center, group);
+    expect(bundle.strapFeatures).toHaveLength(2);
+    expect(bundle.rackFeatures).toHaveLength(9);
+    expect(bundle.tubeFeatures).toHaveLength(45);
+
+    // Check strapping rail length ~12 ft
+    const strapRing = bundle.strapFeatures[0].geometry.coordinates[0];
+    const sideA = distanceFeet(strapRing[0] as [number, number], strapRing[1] as [number, number]);
+    const sideB = distanceFeet(strapRing[1] as [number, number], strapRing[2] as [number, number]);
+    expect(Math.max(sideA, sideB)).toBeCloseTo(12, 0);
+  });
+
+  it('flags strap overflow and insufficient MA parallel rack gap', () => {
+    const overflow = createStrappedGroup(4, { rackCount: 12, gapIn: 8, strapLengthFt: 12 });
+    const issuesOverflow = validateRackSpacing([], 'MA', [overflow]);
+    expect(issuesOverflow.some((i) => i.message.includes('exceeds 12 ft strapping'))).toBe(true);
+
+    const narrowGap = createStrappedGroup(4, { rackCount: 4, gapIn: 4, strapLengthFt: 12 });
+    const issuesGap = validateRackSpacing([], 'MA', [narrowGap]);
+    expect(issuesGap.some((i) => i.message.includes('MA requires 8 in.'))).toBe(true);
   });
 });

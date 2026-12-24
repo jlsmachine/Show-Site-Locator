@@ -12,9 +12,12 @@ import {
 } from 'lucide-react';
 import { BASEMAP_LIST, type BasemapId } from '../data/basemaps';
 
+import type { ShellSize } from '../data/regulations';
+
 export type InteractionMode =
   | { kind: 'pan' }
   | { kind: 'set-center' }
+  | { kind: 'place-group'; caliber: ShellSize }
   | { kind: 'place-rack' }
   | { kind: 'place-marker'; markerType: string }
   | { kind: 'measure' };

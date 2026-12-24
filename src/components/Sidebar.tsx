@@ -15,27 +15,34 @@ import {
   Save,
   Trash2,
   Unlock,
+  Unlink,
 } from 'lucide-react';
 import {
   MARKER_META,
+  getAllEffectiveRacks,
   type MarkerType,
   type SitePlanState,
   type VisibleRings,
 } from '../data/planSchema';
 import {
   CALIBER_COLORS,
+  defaultParallelGapIn,
   getRackPreset,
   getRackStats,
+  groupUsedSpanIn,
+  maxRacksOnStrap,
   validateRackSpacing,
   type MortarRack,
-  type RackArrayConfig,
+  type RackGroup,
   type RackKind,
+  type StrappedLayoutConfig,
 } from '../data/racks';
 import {
   JURISDICTION_INFO,
   SHELL_SIZES,
   formatShellSize,
   getSafetyDistances,
+  parallelRackMinSpacingIn,
   type Jurisdiction,
   type ShellSize,
 } from '../data/regulations';
@@ -55,10 +62,17 @@ interface SidebarProps {
   open: boolean;
   mode: InteractionMode;
   onModeChange: (mode: InteractionMode) => void;
+  selectedGroupId: string | null;
   selectedRackId: string | null;
+  onSelectGroup: (id: string | null) => void;
   onSelectRack: (id: string | null) => void;
   onUpdatePlan: (updater: (prev: SitePlanState) => SitePlanState) => void;
-  onGenerateArray: (config: RackArrayConfig) => void;
+  onGenerateStrappedLayout: (config: StrappedLayoutConfig) => void;
+  onAddGroupNearCenter: (caliber: ShellSize) => void;
+  onUpdateGroup: (id: string, patch: Partial<RackGroup>) => void;
+  onDuplicateGroup: (id: string) => void;
+  onUngroup: (id: string) => void;
+  onDeleteGroup: (id: string) => void;
   onUpdateRack: (id: string, patch: Partial<MortarRack>) => void;
   onDuplicateRack: (id: string) => void;
   onDeleteRack: (id: string) => void;
@@ -77,6 +91,7 @@ interface SidebarProps {
 }
 
 const ARRAY_CALIBER_CHOICES: ShellSize[] = [2.5, 3, 4, 5, 6, 8, 10, 12];
+const STRAP_CALIBER_CHOICES: ShellSize[] = [1.5, 2, 2.5, 3, 4, 5, 6];
 
 export function Sidebar({
   plan,
@@ -85,10 +100,17 @@ export function Sidebar({
   open,
   mode,
   onModeChange,
+  selectedGroupId,
   selectedRackId,
+  onSelectGroup,
   onSelectRack,
   onUpdatePlan,
-  onGenerateArray,
+  onGenerateStrappedLayout,
+  onAddGroupNearCenter,
+  onUpdateGroup,
+  onDuplicateGroup,
+  onUngroup,
+  onDeleteGroup,
   onUpdateRack,
   onDuplicateRack,
   onDeleteRack,
@@ -108,11 +130,15 @@ export function Sidebar({
   const fileInputRef = useRef<HTMLInputElement>(null);
   const [latText, setLatText] = useState(plan.center[1].toFixed(6));
   const [lngText, setLngText] = useState(plan.center[0].toFixed(6));
+  const [dropGroupCaliber, setDropGroupCaliber] = useState<ShellSize>(4);
 
   const distances = getSafetyDistances(plan.jurisdiction, plan.maxShellSize);
   const info = JURISDICTION_INFO[plan.jurisdiction];
-  const stats = getRackStats(plan.racks);
-  const spacingIssues = validateRackSpacing(plan.racks, plan.jurisdiction);
+  const stats = getRackStats(plan.racks, plan.rackGroups);
+  const effectiveRacks = getAllEffectiveRacks(plan);
+  const spacingIssues = validateRackSpacing(plan.racks, plan.jurisdiction, plan.rackGroups);
+
+  const selectedGroup = plan.rackGroups.find((g) => g.id === selectedGroupId) ?? null;
   const selectedRack = plan.racks.find((r) => r.id === selectedRackId) ?? null;
 
   const setRing = (key: keyof VisibleRings, val: boolean) => {
@@ -135,9 +161,9 @@ export function Sidebar({
     onUpdatePlan((prev) => ({ ...prev, center: [lng, lat] }));
   };
 
-  const updateArrayCount = (caliber: ShellSize, delta: number) => {
-    const nextCounts = { ...plan.arrayConfig.counts };
-    const nextVal = Math.max(0, Math.min(40, (nextCounts[caliber] ?? 0) + delta));
+  const updateStrappedCount = (caliber: ShellSize, delta: number) => {
+    const nextCounts = { ...plan.strappedConfig.counts };
+    const nextVal = Math.max(0, Math.min(80, (nextCounts[caliber] ?? 0) + delta));
     if (nextVal === 0) {
       delete nextCounts[caliber];
     } else {
@@ -145,7 +171,7 @@ export function Sidebar({
     }
     onUpdatePlan((prev) => ({
       ...prev,
-      arrayConfig: { ...prev.arrayConfig, counts: nextCounts },
+      strappedConfig: { ...prev.strappedConfig, counts: nextCounts },
     }));
   };
 
@@ -235,7 +261,7 @@ export function Sidebar({
                   onChange={(e) =>
                     onUpdatePlan((prev) => {
                       const auto = e.target.checked;
-                      const largest = getRackStats(prev.racks).largestCaliber;
+                      const largest = getRackStats(prev.racks, prev.rackGroups).largestCaliber;
                       return {
                         ...prev,
                         autoSyncShellSize: auto,
@@ -480,16 +506,16 @@ export function Sidebar({
             <section className="sidebar-section">
               <div className="stats-grid">
                 <div className="stat-cell">
+                  <div className="stat-label">Groups</div>
+                  <div className="stat-value">{stats.totalGroups}</div>
+                </div>
+                <div className="stat-cell">
                   <div className="stat-label">Racks</div>
                   <div className="stat-value">{stats.totalRacks}</div>
                 </div>
                 <div className="stat-cell">
                   <div className="stat-label">Shots</div>
                   <div className="stat-value">{stats.totalShots}</div>
-                </div>
-                <div className="stat-cell">
-                  <div className="stat-label">Max span</div>
-                  <div className="stat-value">{stats.maxOffsetFt} ft</div>
                 </div>
               </div>
 
@@ -503,20 +529,36 @@ export function Sidebar({
                   {spacingIssues[0].message}
                 </div>
               ) : (
-                plan.racks.length > 1 && (
+                stats.totalRacks > 1 && (
                   <div className="notice-box pass">
-                    All placed racks pass overlap and {plan.jurisdiction} parallel spacing checks.
+                    All strapped groups and racks pass overlap, strap length, and{' '}
+                    {plan.jurisdiction} parallel spacing checks.
                   </div>
                 )
               )}
             </section>
 
             <section className="sidebar-section">
-              <h2 className="section-heading">Quick 5-shot rack array</h2>
+              <h2 className="section-heading">12 ft wood-strapped group builder</h2>
+              <p className="section-note">
+                Parallel 5-shot racks strapped across both ends. Counts auto-pack into full{' '}
+                {plan.strappedConfig.strapLengthFt} ft groups (shells over 6" become standalone
+                sand drums).
+              </p>
+
               <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
                 {ARRAY_CALIBER_CHOICES.map((cal) => {
-                  const preset = getRackPreset(cal, plan.arrayConfig.tight3In);
-                  const count = plan.arrayConfig.counts[cal] ?? 0;
+                  const preset = getRackPreset(cal, plan.strappedConfig.tight3In);
+                  const count = plan.strappedConfig.counts[cal] ?? 0;
+                  const gapIn =
+                    plan.strappedConfig.customGapIn !== undefined
+                      ? plan.strappedConfig.customGapIn
+                      : defaultParallelGapIn(cal);
+                  const perStrap = maxRacksOnStrap(
+                    preset.widthIn,
+                    gapIn,
+                    plan.strappedConfig.strapLengthFt
+                  );
                   return (
                     <div key={cal} className="caliber-stepper-row">
                       <div className="caliber-stepper-label">
@@ -526,17 +568,20 @@ export function Sidebar({
                         />
                         <span>
                           {formatShellSize(cal)}{' '}
-                          {preset.kind === 'drum' ? 'drum (1)' : '5-shot'}{' '}
-                          <span style={{ color: 'var(--text-muted)' }}>
-                            ({preset.lengthIn}x{preset.widthIn}")
-                          </span>
+                          {preset.kind === 'drum' ? (
+                            <span style={{ color: 'var(--text-muted)' }}>drum (1)</span>
+                          ) : (
+                            <span style={{ color: 'var(--text-muted)' }}>
+                              ({perStrap}/strap)
+                            </span>
+                          )}
                         </span>
                       </div>
                       <div className="stepper-controls">
                         <button
                           type="button"
                           className="icon-btn"
-                          onClick={() => updateArrayCount(cal, -1)}
+                          onClick={() => updateStrappedCount(cal, -1)}
                           aria-label={`Remove ${cal} inch rack`}
                         >
                           <Minus size={13} />
@@ -545,7 +590,7 @@ export function Sidebar({
                         <button
                           type="button"
                           className="icon-btn"
-                          onClick={() => updateArrayCount(cal, 1)}
+                          onClick={() => updateStrappedCount(cal, 1)}
                           aria-label={`Add ${cal} inch rack`}
                         >
                           <Plus size={13} />
@@ -559,70 +604,56 @@ export function Sidebar({
               <label className="checkbox-row">
                 <input
                   type="checkbox"
-                  checked={plan.arrayConfig.tight3In}
+                  checked={plan.strappedConfig.tight3In}
                   onChange={(e) =>
                     onUpdatePlan((prev) => ({
                       ...prev,
-                      arrayConfig: { ...prev.arrayConfig, tight3In: e.target.checked },
+                      strappedConfig: {
+                        ...prev.strappedConfig,
+                        tight3In: e.target.checked,
+                      },
                     }))
                   }
                 />
                 <span>Use tight 3" racks (22"x6" instead of 28"x7")</span>
               </label>
 
-              <div className="field-grid-3">
+              <div className="field-grid-2">
                 <label className="field-label">
-                  Row gap ft
+                  Strap length (ft)
                   <input
                     type="number"
-                    min={0.5}
-                    step={0.5}
+                    min={4}
+                    max={24}
+                    step={1}
                     className="input-field tabular"
-                    value={plan.arrayConfig.rowSpacingFt}
+                    value={plan.strappedConfig.strapLengthFt}
                     onChange={(e) =>
                       onUpdatePlan((prev) => ({
                         ...prev,
-                        arrayConfig: {
-                          ...prev.arrayConfig,
-                          rowSpacingFt: Math.max(0.5, Number(e.target.value) || 3),
+                        strappedConfig: {
+                          ...prev.strappedConfig,
+                          strapLengthFt: Math.max(4, Math.min(24, Number(e.target.value) || 12)),
                         },
                       }))
                     }
                   />
                 </label>
                 <label className="field-label">
-                  Rack gap ft
-                  <input
-                    type="number"
-                    min={0.25}
-                    step={0.25}
-                    className="input-field tabular"
-                    value={plan.arrayConfig.colGapFt}
-                    onChange={(e) =>
-                      onUpdatePlan((prev) => ({
-                        ...prev,
-                        arrayConfig: {
-                          ...prev.arrayConfig,
-                          colGapFt: Math.max(0.25, Number(e.target.value) || 1),
-                        },
-                      }))
-                    }
-                  />
-                </label>
-                <label className="field-label">
-                  Per row
+                  Group aisle gap (ft)
                   <input
                     type="number"
                     min={1}
-                    max={20}
+                    max={40}
+                    step={0.5}
                     className="input-field tabular"
-                    value={plan.arrayConfig.maxPerRow}
+                    value={plan.strappedConfig.groupSpacingFt}
                     onChange={(e) =>
                       onUpdatePlan((prev) => ({
                         ...prev,
-                        arrayConfig: {
-                          ...prev.arrayConfig,
-                          maxPerRow: Math.max(1, Math.min(20, Number(e.target.value) || 5)),
+                        strappedConfig: {
+                          ...prev.strappedConfig,
+                          groupSpacingFt: Math.max(1, Number(e.target.value) || 5),
                         },
                       }))
                     }
@@ -631,18 +662,18 @@ export function Sidebar({
               </div>
 
               <label className="field-label">
-                Array rotation ({Math.round(plan.arrayConfig.arrayBearingDeg)} deg)
+                Layout rotation ({Math.round(plan.strappedConfig.arrayBearingDeg)} deg)
                 <input
                   type="range"
                   min={0}
                   max={359}
                   className="range-field"
-                  value={plan.arrayConfig.arrayBearingDeg}
+                  value={plan.strappedConfig.arrayBearingDeg}
                   onChange={(e) =>
                     onUpdatePlan((prev) => ({
                       ...prev,
-                      arrayConfig: {
-                        ...prev.arrayConfig,
+                      strappedConfig: {
+                        ...prev.strappedConfig,
                         arrayBearingDeg: Number(e.target.value),
                       },
                     }))
@@ -650,29 +681,299 @@ export function Sidebar({
                 />
               </label>
 
-              <div className="field-grid-2">
+              <button
+                type="button"
+                className="btn-primary"
+                onClick={() => onGenerateStrappedLayout(plan.strappedConfig)}
+              >
+                Generate {plan.strappedConfig.strapLengthFt} ft groups
+              </button>
+
+              <div
+                style={{
+                  display: 'grid',
+                  gridTemplateColumns: '78px 1fr 72px',
+                  gap: 8,
+                  alignItems: 'end',
+                }}
+              >
+                <label className="field-label">
+                  Add caliber
+                  <select
+                    className="select-field"
+                    value={dropGroupCaliber}
+                    onChange={(e) => setDropGroupCaliber(Number(e.target.value) as ShellSize)}
+                  >
+                    {STRAP_CALIBER_CHOICES.map((s) => (
+                      <option key={s} value={s}>
+                        {formatShellSize(s)}
+                      </option>
+                    ))}
+                  </select>
+                </label>
                 <button
                   type="button"
-                  className="btn-primary"
-                  onClick={() => onGenerateArray(plan.arrayConfig)}
+                  className="btn-secondary"
+                  style={{ whiteSpace: 'nowrap' }}
+                  onClick={() => onAddGroupNearCenter(dropGroupCaliber)}
                 >
-                  Generate array
+                  <Plus size={14} />
+                  <span>Add group</span>
                 </button>
                 <button
                   type="button"
-                  className={`btn-secondary ${mode.kind === 'place-rack' ? 'active' : ''}`}
+                  className={`btn-secondary ${mode.kind === 'place-group' ? 'active' : ''}`}
+                  style={{ whiteSpace: 'nowrap' }}
                   onClick={() =>
                     onModeChange(
-                      mode.kind === 'place-rack' ? { kind: 'pan' } : { kind: 'place-rack' }
+                      mode.kind === 'place-group'
+                        ? { kind: 'pan' }
+                        : { kind: 'place-group', caliber: dropGroupCaliber }
                     )
                   }
                 >
-                  <Plus size={14} />
-                  <span>Drop rack</span>
+                  Drop
                 </button>
               </div>
             </section>
 
+            {/* Selected 12 ft Strapped Group Inspector */}
+            {selectedGroup && (() => {
+              const maxFit = maxRacksOnStrap(
+                selectedGroup.widthIn,
+                selectedGroup.gapIn,
+                selectedGroup.strapLengthFt
+              );
+              const usedFt = (
+                groupUsedSpanIn(
+                  selectedGroup.rackCount,
+                  selectedGroup.widthIn,
+                  selectedGroup.gapIn
+                ) / 12
+              ).toFixed(1);
+              const maMinGap = parallelRackMinSpacingIn(selectedGroup.caliber);
+              return (
+                <section className="sidebar-section">
+                  <h2 className="section-heading">Selected group: {selectedGroup.label}</h2>
+                  <p className="section-note tabular">
+                    Using {usedFt} ft of {selectedGroup.strapLengthFt} ft strapping ({selectedGroup.rackCount} / max {maxFit} fit).
+                  </p>
+                  <div className="field-grid-2">
+                    <label className="field-label">
+                      Label
+                      <input
+                        type="text"
+                        className="input-field"
+                        value={selectedGroup.label}
+                        onChange={(e) =>
+                          onUpdateGroup(selectedGroup.id, { label: e.target.value })
+                        }
+                      />
+                    </label>
+                    <label className="field-label">
+                      Caliber
+                      <select
+                        className="select-field"
+                        value={selectedGroup.caliber}
+                        onChange={(e) => {
+                          const cal = Number(e.target.value) as ShellSize;
+                          const preset = getRackPreset(cal, plan.strappedConfig.tight3In);
+                          const gapIn = defaultParallelGapIn(cal);
+                          const rackCount = maxRacksOnStrap(
+                            preset.widthIn,
+                            gapIn,
+                            selectedGroup.strapLengthFt
+                          );
+                          onUpdateGroup(selectedGroup.id, {
+                            caliber: cal,
+                            lengthIn: preset.lengthIn,
+                            widthIn: preset.widthIn,
+                            shotsPerRack: preset.shots,
+                            gapIn,
+                            rackCount,
+                          });
+                        }}
+                      >
+                        {STRAP_CALIBER_CHOICES.map((s) => (
+                          <option key={s} value={s}>
+                            {formatShellSize(s)}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                  </div>
+
+                  <div className="field-grid-2" style={{ alignItems: 'end' }}>
+                    <label className="field-label">
+                      Racks on strap
+                      <input
+                        type="number"
+                        min={1}
+                        max={30}
+                        className="input-field tabular"
+                        value={selectedGroup.rackCount}
+                        onChange={(e) =>
+                          onUpdateGroup(selectedGroup.id, {
+                            rackCount: Math.max(1, Math.min(30, Number(e.target.value) || 1)),
+                          })
+                        }
+                      />
+                    </label>
+                    <button
+                      type="button"
+                      className="btn-secondary"
+                      onClick={() => onUpdateGroup(selectedGroup.id, { rackCount: maxFit })}
+                    >
+                      Auto-fill ({maxFit})
+                    </button>
+                  </div>
+
+                  <div className="field-grid-2">
+                    <label className="field-label">
+                      Strap length (ft)
+                      <input
+                        type="number"
+                        min={4}
+                        max={24}
+                        step={0.5}
+                        className="input-field tabular"
+                        value={selectedGroup.strapLengthFt}
+                        onChange={(e) =>
+                          onUpdateGroup(selectedGroup.id, {
+                            strapLengthFt: Math.max(4, Math.min(24, Number(e.target.value) || 12)),
+                          })
+                        }
+                      />
+                    </label>
+                    <label className="field-label">
+                      Rack gap (in.) · MA min {maMinGap}"
+                      <input
+                        type="number"
+                        min={0}
+                        step={0.5}
+                        className="input-field tabular"
+                        value={selectedGroup.gapIn}
+                        onChange={(e) =>
+                          onUpdateGroup(selectedGroup.id, {
+                            gapIn: Math.max(0, Number(e.target.value) || 0),
+                          })
+                        }
+                      />
+                    </label>
+                  </div>
+
+                  <div className="field-grid-2">
+                    <label className="field-label">
+                      Rack length (in.)
+                      <input
+                        type="number"
+                        min={12}
+                        step={0.5}
+                        className="input-field tabular"
+                        value={selectedGroup.lengthIn}
+                        onChange={(e) =>
+                          onUpdateGroup(selectedGroup.id, {
+                            lengthIn: Math.max(12, Number(e.target.value) || 28),
+                          })
+                        }
+                      />
+                    </label>
+                    <label className="field-label">
+                      Rack width (in.)
+                      <input
+                        type="number"
+                        min={4}
+                        step={0.5}
+                        className="input-field tabular"
+                        value={selectedGroup.widthIn}
+                        onChange={(e) =>
+                          onUpdateGroup(selectedGroup.id, {
+                            widthIn: Math.max(4, Number(e.target.value) || 7),
+                          })
+                        }
+                      />
+                    </label>
+                  </div>
+
+                  <label className="field-label">
+                    Rotation ({Math.round(selectedGroup.bearingDeg)} deg)
+                    <input
+                      type="range"
+                      min={0}
+                      max={359}
+                      className="range-field"
+                      value={selectedGroup.bearingDeg}
+                      onChange={(e) =>
+                        onUpdateGroup(selectedGroup.id, {
+                          bearingDeg: Number(e.target.value),
+                        })
+                      }
+                    />
+                  </label>
+
+                  <div className="field-grid-2">
+                    <label className="field-label">
+                      East offset (ft)
+                      <input
+                        type="number"
+                        step={0.5}
+                        className="input-field tabular"
+                        value={selectedGroup.offsetEastFt}
+                        onChange={(e) =>
+                          onUpdateGroup(selectedGroup.id, {
+                            offsetEastFt: Number(e.target.value) || 0,
+                          })
+                        }
+                      />
+                    </label>
+                    <label className="field-label">
+                      North offset (ft)
+                      <input
+                        type="number"
+                        step={0.5}
+                        className="input-field tabular"
+                        value={selectedGroup.offsetNorthFt}
+                        onChange={(e) =>
+                          onUpdateGroup(selectedGroup.id, {
+                            offsetNorthFt: Number(e.target.value) || 0,
+                          })
+                        }
+                      />
+                    </label>
+                  </div>
+
+                  <div className="field-grid-3">
+                    <button
+                      type="button"
+                      className="btn-secondary"
+                      onClick={() => onDuplicateGroup(selectedGroup.id)}
+                    >
+                      <Copy size={13} />
+                      <span>Copy</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="btn-secondary"
+                      onClick={() => onUngroup(selectedGroup.id)}
+                      title="Convert this group into individual unstrapped racks"
+                    >
+                      <Unlink size={13} />
+                      <span>Ungroup</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="btn-danger"
+                      onClick={() => onDeleteGroup(selectedGroup.id)}
+                    >
+                      <Trash2 size={13} />
+                      <span>Delete</span>
+                    </button>
+                  </div>
+                </section>
+              );
+            })()}
+
+            {/* Selected Standalone Rack/Drum Inspector */}
             {selectedRack && (
               <section className="sidebar-section">
                 <h2 className="section-heading">Selected rack: {selectedRack.label}</h2>
@@ -695,7 +996,7 @@ export function Sidebar({
                       value={selectedRack.caliber}
                       onChange={(e) => {
                         const cal = Number(e.target.value) as ShellSize;
-                        const preset = getRackPreset(cal, plan.arrayConfig.tight3In);
+                        const preset = getRackPreset(cal, plan.strappedConfig.tight3In);
                         onUpdateRack(selectedRack.id, {
                           caliber: cal,
                           kind: preset.kind,
@@ -749,39 +1050,6 @@ export function Sidebar({
                   </label>
                 </div>
 
-                <div className="field-grid-2">
-                  <label className="field-label">
-                    Length (in.)
-                    <input
-                      type="number"
-                      min={6}
-                      step={0.5}
-                      className="input-field tabular"
-                      value={selectedRack.lengthIn}
-                      onChange={(e) =>
-                        onUpdateRack(selectedRack.id, {
-                          lengthIn: Math.max(6, Number(e.target.value) || 24),
-                        })
-                      }
-                    />
-                  </label>
-                  <label className="field-label">
-                    Width (in.)
-                    <input
-                      type="number"
-                      min={4}
-                      step={0.5}
-                      className="input-field tabular"
-                      value={selectedRack.widthIn}
-                      onChange={(e) =>
-                        onUpdateRack(selectedRack.id, {
-                          widthIn: Math.max(4, Number(e.target.value) || 7),
-                        })
-                      }
-                    />
-                  </label>
-                </div>
-
                 <label className="field-label">
                   Rotation ({Math.round(selectedRack.bearingDeg)} deg)
                   <input
@@ -797,37 +1065,6 @@ export function Sidebar({
                     }
                   />
                 </label>
-
-                <div className="field-grid-2">
-                  <label className="field-label">
-                    East offset (ft)
-                    <input
-                      type="number"
-                      step={0.5}
-                      className="input-field tabular"
-                      value={selectedRack.offsetEastFt}
-                      onChange={(e) =>
-                        onUpdateRack(selectedRack.id, {
-                          offsetEastFt: Number(e.target.value) || 0,
-                        })
-                      }
-                    />
-                  </label>
-                  <label className="field-label">
-                    North offset (ft)
-                    <input
-                      type="number"
-                      step={0.5}
-                      className="input-field tabular"
-                      value={selectedRack.offsetNorthFt}
-                      onChange={(e) =>
-                        onUpdateRack(selectedRack.id, {
-                          offsetNorthFt: Number(e.target.value) || 0,
-                        })
-                      }
-                    />
-                  </label>
-                </div>
 
                 <div className="field-grid-2">
                   <button
@@ -851,37 +1088,107 @@ export function Sidebar({
             )}
 
             <section className="sidebar-section">
-              <h2 className="section-heading">Placed racks ({plan.racks.length})</h2>
-              <p className="section-note">Click any rack to edit, or drag directly on the map.</p>
-              <div className="item-list">
-                {plan.racks.map((r) => (
-                  <div
-                    key={r.id}
-                    className={`list-item ${r.id === selectedRackId ? 'selected' : ''}`}
-                    onClick={() => onSelectRack(r.id)}
-                    role="button"
-                    tabIndex={0}
-                    onKeyDown={(e) => {
-                      if (e.key === 'Enter' || e.key === ' ') onSelectRack(r.id);
-                    }}
-                  >
-                    <div className="list-item-main">
-                      <span className="list-item-title">
-                        <span
-                          className="swatch"
-                          style={{ background: CALIBER_COLORS[r.caliber].fill }}
-                        />
-                        {r.label}
-                      </span>
-                      <span className="list-item-sub tabular">
-                        {formatShellSize(r.caliber)} · {r.shots} shot · {r.lengthIn}"x{r.widthIn}"
-                      </span>
+              <h2 className="section-heading">Strapped groups ({plan.rackGroups.length})</h2>
+              <p className="section-note">
+                Click any group to edit, or drag it directly on the map as one unit.
+              </p>
+              {plan.rackGroups.length === 0 ? (
+                <p className="section-note">No strapped groups placed yet.</p>
+              ) : (
+                <div className="item-list">
+                  {plan.rackGroups.map((g) => (
+                    <div
+                      key={g.id}
+                      className={`list-item ${g.id === selectedGroupId ? 'selected' : ''}`}
+                      onClick={() => {
+                        onSelectGroup(g.id);
+                        onSelectRack(null);
+                      }}
+                      role="button"
+                      tabIndex={0}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' || e.key === ' ') {
+                          onSelectGroup(g.id);
+                          onSelectRack(null);
+                        }
+                      }}
+                    >
+                      <div className="list-item-main">
+                        <span className="list-item-title">
+                          <span
+                            className="swatch"
+                            style={{ background: CALIBER_COLORS[g.caliber].fill }}
+                          />
+                          {g.label}
+                        </span>
+                        <span className="list-item-sub tabular">
+                          {g.rackCount}x {formatShellSize(g.caliber)} ({g.rackCount * g.shotsPerRack}{' '}
+                          shots) · {g.strapLengthFt} ft strap · {g.gapIn}" gap
+                        </span>
+                      </div>
+                      <span className="list-item-sub tabular">{Math.round(g.bearingDeg)}°</span>
                     </div>
-                    <span className="list-item-sub tabular">{Math.round(r.bearingDeg)}°</span>
-                  </div>
-                ))}
-              </div>
+                  ))}
+                </div>
+              )}
             </section>
+
+            {plan.racks.length > 0 && (
+              <section className="sidebar-section">
+                <div className="field-row">
+                  <h2 className="section-heading">
+                    Standalone racks / drums ({plan.racks.length})
+                  </h2>
+                  <button
+                    type="button"
+                    className={`btn-secondary ${mode.kind === 'place-rack' ? 'active' : ''}`}
+                    style={{ height: 28, padding: '0 8px' }}
+                    onClick={() =>
+                      onModeChange(
+                        mode.kind === 'place-rack' ? { kind: 'pan' } : { kind: 'place-rack' }
+                      )
+                    }
+                  >
+                    Drop
+                  </button>
+                </div>
+                <div className="item-list">
+                  {plan.racks.map((r) => (
+                    <div
+                      key={r.id}
+                      className={`list-item ${r.id === selectedRackId ? 'selected' : ''}`}
+                      onClick={() => {
+                        onSelectRack(r.id);
+                        onSelectGroup(null);
+                      }}
+                      role="button"
+                      tabIndex={0}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' || e.key === ' ') {
+                          onSelectRack(r.id);
+                          onSelectGroup(null);
+                        }
+                      }}
+                    >
+                      <div className="list-item-main">
+                        <span className="list-item-title">
+                          <span
+                            className="swatch"
+                            style={{ background: CALIBER_COLORS[r.caliber].fill }}
+                          />
+                          {r.label}
+                        </span>
+                        <span className="list-item-sub tabular">
+                          {formatShellSize(r.caliber)} · {r.shots} shot · {r.lengthIn}"x
+                          {r.widthIn}"
+                        </span>
+                      </div>
+                      <span className="list-item-sub tabular">{Math.round(r.bearingDeg)}°</span>
+                    </div>
+                  ))}
+                </div>
+              </section>
+            )}
           </>
         )}
 
@@ -940,7 +1247,7 @@ export function Sidebar({
                 <div className="item-list" style={{ maxHeight: 320 }}>
                   {plan.markers.map((m) => {
                     const meta = MARKER_META[m.type];
-                    const dFt = distanceToNearestRackFt(plan.center, plan.racks, m.lngLat);
+                    const dFt = distanceToNearestRackFt(plan.center, effectiveRacks, m.lngLat);
                     let required = 0;
                     if (m.type === 'firing-panel') required = distances.firingPanelMinFt;
                     if (m.type === 'ready-box') required = distances.readyBoxMinFt;
@@ -971,7 +1278,9 @@ export function Sidebar({
                             {required > 0 ? ` (min ${required} ft)` : ''}
                           </span>
                         </div>
-                        <span className={`status-text ${required === 0 ? '' : pass ? 'pass' : 'fail'}`}>
+                        <span
+                          className={`status-text ${required === 0 ? '' : pass ? 'pass' : 'fail'}`}
+                        >
                           {required === 0 ? 'Ref' : pass ? 'Pass' : 'Check'}
                         </span>
                         <button
@@ -1004,7 +1313,9 @@ export function Sidebar({
                 )}
               </div>
               {plan.measurements.length === 0 ? (
-                <p className="section-note">Use the Measure button in the top bar to log distances.</p>
+                <p className="section-note">
+                  Use the Measure button in the top bar to log distances.
+                </p>
               ) : (
                 <div className="item-list">
                   {plan.measurements.map((seg) => {
