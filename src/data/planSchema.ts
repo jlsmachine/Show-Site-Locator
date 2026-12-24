@@ -1,0 +1,243 @@
+import type { BasemapId } from './basemaps';
+import type { Jurisdiction, ShellSize } from './regulations';
+import {
+  DEFAULT_ARRAY_CONFIG,
+  generateRackArray,
+  type MortarRack,
+  type RackArrayConfig,
+} from './racks';
+import { SHELL_SIZES } from './regulations';
+
+export type MarkerType =
+  | 'firing-panel'
+  | 'ready-box'
+  | 'overhead'
+  | 'spectator'
+  | 'building'
+  | 'hazard';
+
+export interface SiteMarker {
+  id: string;
+  type: MarkerType;
+  label: string;
+  lngLat: [number, number];
+}
+
+export interface MeasurementSegment {
+  id: string;
+  label: string;
+  points: [number, number][];
+}
+
+export interface VisibleRings {
+  spectatorVertical: boolean;
+  specialHazards: boolean;
+  healthCare: boolean;
+  nhBuildingsRoads: boolean;
+  nhTents: boolean;
+  overheadCluster: boolean;
+}
+
+export interface SitePlanState {
+  schemaVersion: 1;
+  siteName: string;
+  showDate: string;
+  operatorName: string;
+  notes: string;
+  jurisdiction: Jurisdiction;
+  center: [number, number]; // [lng, lat]
+  centerLocked: boolean;
+  maxShellSize: ShellSize;
+  autoSyncShellSize: boolean;
+  angledEnabled: boolean;
+  aimBearingDeg: number;
+  basemap: BasemapId;
+  showLabelsOverlay: boolean;
+  visibleRings: VisibleRings;
+  racks: MortarRack[];
+  arrayConfig: RackArrayConfig;
+  markers: SiteMarker[];
+  measurements: MeasurementSegment[];
+}
+
+export const MARKER_META: Record<
+  MarkerType,
+  { label: string; color: string; shortCode: string; defaultOffsetFt: [number, number] }
+> = {
+  'firing-panel': {
+    label: 'Firing Panel',
+    color: '#38BDF8',
+    shortCode: 'FP',
+    defaultOffsetFt: [0, -80],
+  },
+  'ready-box': {
+    label: 'Ready Box',
+    color: '#FACC15',
+    shortCode: 'RB',
+    defaultOffsetFt: [-35, -35],
+  },
+  overhead: {
+    label: 'Overhead / Tree',
+    color: '#F472B6',
+    shortCode: 'OH',
+    defaultOffsetFt: [35, 35],
+  },
+  spectator: {
+    label: 'Spectator Area',
+    color: '#F59E0B',
+    shortCode: 'SP',
+    defaultOffsetFt: [0, -295],
+  },
+  building: {
+    label: 'Building / Road',
+    color: '#A78BFA',
+    shortCode: 'BR',
+    defaultOffsetFt: [220, 0],
+  },
+  hazard: {
+    label: 'Special Hazard',
+    color: '#EF4444',
+    shortCode: 'HZ',
+    defaultOffsetFt: [-580, 0],
+  },
+};
+
+export const STORAGE_KEY = 'show-site-locator:plan-v1';
+
+// Default center: open field / park near Lowell / Chelmsford MA border region
+export function createDefaultPlanState(): SitePlanState {
+  return {
+    schemaVersion: 1,
+    siteName: 'Sample Display Site',
+    showDate: '2027-07-04',
+    operatorName: '',
+    notes: '',
+    jurisdiction: 'MA',
+    center: [-71.3292, 42.6336],
+    centerLocked: false,
+    maxShellSize: 4,
+    autoSyncShellSize: false,
+    angledEnabled: false,
+    aimBearingDeg: 0,
+    basemap: 'esri',
+    showLabelsOverlay: true,
+    visibleRings: {
+      spectatorVertical: true,
+      specialHazards: true,
+      healthCare: true,
+      nhBuildingsRoads: true,
+      nhTents: false,
+      overheadCluster: true,
+    },
+    racks: generateRackArray(DEFAULT_ARRAY_CONFIG),
+    arrayConfig: {
+      ...DEFAULT_ARRAY_CONFIG,
+      counts: { ...DEFAULT_ARRAY_CONFIG.counts },
+    },
+    markers: [],
+    measurements: [],
+  };
+}
+
+export function serializePlan(state: SitePlanState): string {
+  return JSON.stringify(state, null, 2);
+}
+
+export function parsePlanJson(
+  raw: string
+): { ok: true; plan: SitePlanState } | { ok: false; error: string } {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return { ok: false, error: 'File is not valid JSON.' };
+  }
+
+  if (!parsed || typeof parsed !== 'object') {
+    return { ok: false, error: 'Plan file must be a JSON object.' };
+  }
+
+  const obj = parsed as Record<string, unknown>;
+  if (obj.schemaVersion !== 1) {
+    return { ok: false, error: 'Unsupported plan schema version.' };
+  }
+  if (obj.jurisdiction !== 'MA' && obj.jurisdiction !== 'NH') {
+    return { ok: false, error: 'Invalid jurisdiction (expected MA or NH).' };
+  }
+  if (
+    !Array.isArray(obj.center) ||
+    obj.center.length !== 2 ||
+    typeof obj.center[0] !== 'number' ||
+    typeof obj.center[1] !== 'number' ||
+    !Number.isFinite(obj.center[0]) ||
+    !Number.isFinite(obj.center[1])
+  ) {
+    return { ok: false, error: 'Invalid show center coordinates.' };
+  }
+  if (!SHELL_SIZES.includes(obj.maxShellSize as ShellSize)) {
+    return { ok: false, error: 'Invalid max shell size.' };
+  }
+  if (!Array.isArray(obj.racks)) {
+    return { ok: false, error: 'Plan racks must be an array.' };
+  }
+
+  const validBasemaps: BasemapId[] = ['esri', 'massgis', 'nhgranit', 'usgs'];
+  const defaults = createDefaultPlanState();
+
+  const plan: SitePlanState = {
+    schemaVersion: 1,
+    siteName: typeof obj.siteName === 'string' ? obj.siteName : defaults.siteName,
+    showDate: typeof obj.showDate === 'string' ? obj.showDate : '',
+    operatorName: typeof obj.operatorName === 'string' ? obj.operatorName : '',
+    notes: typeof obj.notes === 'string' ? obj.notes : '',
+    jurisdiction: obj.jurisdiction,
+    center: [obj.center[0], obj.center[1]],
+    centerLocked: Boolean(obj.centerLocked),
+    maxShellSize: obj.maxShellSize as ShellSize,
+    autoSyncShellSize: Boolean(obj.autoSyncShellSize),
+    angledEnabled: Boolean(obj.angledEnabled),
+    aimBearingDeg:
+      typeof obj.aimBearingDeg === 'number' && Number.isFinite(obj.aimBearingDeg)
+        ? ((obj.aimBearingDeg % 360) + 360) % 360
+        : 0,
+    basemap: validBasemaps.includes(obj.basemap as BasemapId)
+      ? (obj.basemap as BasemapId)
+      : defaults.basemap,
+    showLabelsOverlay:
+      typeof obj.showLabelsOverlay === 'boolean' ? obj.showLabelsOverlay : true,
+    visibleRings:
+      obj.visibleRings && typeof obj.visibleRings === 'object'
+        ? { ...defaults.visibleRings, ...(obj.visibleRings as Partial<VisibleRings>) }
+        : defaults.visibleRings,
+    racks: obj.racks as MortarRack[],
+    arrayConfig:
+      obj.arrayConfig && typeof obj.arrayConfig === 'object'
+        ? { ...defaults.arrayConfig, ...(obj.arrayConfig as Partial<RackArrayConfig>) }
+        : defaults.arrayConfig,
+    markers: Array.isArray(obj.markers) ? (obj.markers as SiteMarker[]) : [],
+    measurements: Array.isArray(obj.measurements)
+      ? (obj.measurements as MeasurementSegment[])
+      : [],
+  };
+
+  return { ok: true, plan };
+}
+
+export function loadPlanFromStorage(): SitePlanState {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY);
+    if (!raw) return createDefaultPlanState();
+    const res = parsePlanJson(raw);
+    return res.ok ? res.plan : createDefaultPlanState();
+  } catch {
+    return createDefaultPlanState();
+  }
+}
+
+export function savePlanToStorage(state: SitePlanState): void {
+  try {
+    localStorage.setItem(STORAGE_KEY, serializePlan(state));
+  } catch {
+    // Ignore storage quota errors in restricted browsing contexts.
+  }
+}

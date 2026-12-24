@@ -1,0 +1,1183 @@
+import { useRef, useState } from 'react';
+import {
+  Copy,
+  Crosshair,
+  Download,
+  FileText,
+  FolderOpen,
+  Layers,
+  Lock,
+  MapPin,
+  Minus,
+  Plus,
+  Printer,
+  RotateCcw,
+  Save,
+  Trash2,
+  Unlock,
+} from 'lucide-react';
+import {
+  MARKER_META,
+  type MarkerType,
+  type SitePlanState,
+  type VisibleRings,
+} from '../data/planSchema';
+import {
+  CALIBER_COLORS,
+  getRackPreset,
+  getRackStats,
+  validateRackSpacing,
+  type MortarRack,
+  type RackArrayConfig,
+  type RackKind,
+} from '../data/racks';
+import {
+  JURISDICTION_INFO,
+  SHELL_SIZES,
+  formatShellSize,
+  getSafetyDistances,
+  type Jurisdiction,
+  type ShellSize,
+} from '../data/regulations';
+import {
+  bearingDegrees,
+  distanceFeet,
+  distanceToNearestRackFt,
+} from '../geo/geometry';
+import type { InteractionMode } from './TopBar';
+
+export type SidebarTab = 'site' | 'racks' | 'markers' | 'export';
+
+interface SidebarProps {
+  plan: SitePlanState;
+  tab: SidebarTab;
+  onTabChange: (tab: SidebarTab) => void;
+  open: boolean;
+  mode: InteractionMode;
+  onModeChange: (mode: InteractionMode) => void;
+  selectedRackId: string | null;
+  onSelectRack: (id: string | null) => void;
+  onUpdatePlan: (updater: (prev: SitePlanState) => SitePlanState) => void;
+  onGenerateArray: (config: RackArrayConfig) => void;
+  onUpdateRack: (id: string, patch: Partial<MortarRack>) => void;
+  onDuplicateRack: (id: string) => void;
+  onDeleteRack: (id: string) => void;
+  onAddMarkerAtOffset: (type: MarkerType) => void;
+  onDeleteMarker: (id: string) => void;
+  onRenameMarker: (id: string, label: string) => void;
+  onDeleteMeasurement: (id: string) => void;
+  onClearMeasurements: () => void;
+  onExportPng: () => Promise<void>;
+  onExportPdf: () => Promise<void>;
+  onSaveJson: () => void;
+  onLoadJson: (file: File) => void;
+  onResetPlan: () => void;
+  exportMessage: string | null;
+  exportBusy: boolean;
+}
+
+const ARRAY_CALIBER_CHOICES: ShellSize[] = [2.5, 3, 4, 5, 6, 8, 10, 12];
+
+export function Sidebar({
+  plan,
+  tab,
+  onTabChange,
+  open,
+  mode,
+  onModeChange,
+  selectedRackId,
+  onSelectRack,
+  onUpdatePlan,
+  onGenerateArray,
+  onUpdateRack,
+  onDuplicateRack,
+  onDeleteRack,
+  onAddMarkerAtOffset,
+  onDeleteMarker,
+  onRenameMarker,
+  onDeleteMeasurement,
+  onClearMeasurements,
+  onExportPng,
+  onExportPdf,
+  onSaveJson,
+  onLoadJson,
+  onResetPlan,
+  exportMessage,
+  exportBusy,
+}: SidebarProps) {
+  const fileInputRef = useRef<HTMLInputElement>(null);
+  const [latText, setLatText] = useState(plan.center[1].toFixed(6));
+  const [lngText, setLngText] = useState(plan.center[0].toFixed(6));
+
+  const distances = getSafetyDistances(plan.jurisdiction, plan.maxShellSize);
+  const info = JURISDICTION_INFO[plan.jurisdiction];
+  const stats = getRackStats(plan.racks);
+  const spacingIssues = validateRackSpacing(plan.racks, plan.jurisdiction);
+  const selectedRack = plan.racks.find((r) => r.id === selectedRackId) ?? null;
+
+  const setRing = (key: keyof VisibleRings, val: boolean) => {
+    onUpdatePlan((prev) => ({
+      ...prev,
+      visibleRings: { ...prev.visibleRings, [key]: val },
+    }));
+  };
+
+  const setJurisdiction = (j: Jurisdiction) => {
+    onUpdatePlan((prev) => ({ ...prev, jurisdiction: j }));
+  };
+
+  const applyManualCoords = () => {
+    const lat = parseFloat(latText);
+    const lng = parseFloat(lngText);
+    if (!Number.isFinite(lat) || !Number.isFinite(lng) || Math.abs(lat) > 90 || Math.abs(lng) > 180) {
+      return;
+    }
+    onUpdatePlan((prev) => ({ ...prev, center: [lng, lat] }));
+  };
+
+  const updateArrayCount = (caliber: ShellSize, delta: number) => {
+    const nextCounts = { ...plan.arrayConfig.counts };
+    const nextVal = Math.max(0, Math.min(40, (nextCounts[caliber] ?? 0) + delta));
+    if (nextVal === 0) {
+      delete nextCounts[caliber];
+    } else {
+      nextCounts[caliber] = nextVal;
+    }
+    onUpdatePlan((prev) => ({
+      ...prev,
+      arrayConfig: { ...prev.arrayConfig, counts: nextCounts },
+    }));
+  };
+
+  return (
+    <aside className={`sidebar ${open ? 'open' : ''}`} aria-label="Show planning controls">
+      <nav className="sidebar-tabs" role="tablist">
+        {(
+          [
+            { id: 'site', label: 'Site', icon: Layers },
+            { id: 'racks', label: 'Racks', icon: Plus },
+            { id: 'markers', label: 'Markers', icon: MapPin },
+            { id: 'export', label: 'Export', icon: Download },
+          ] as const
+        ).map((item) => {
+          const Icon = item.icon;
+          return (
+            <button
+              key={item.id}
+              type="button"
+              role="tab"
+              aria-selected={tab === item.id}
+              className={`sidebar-tab ${tab === item.id ? 'active' : ''}`}
+              onClick={() => onTabChange(item.id)}
+            >
+              <Icon size={14} />
+              <span>{item.label}</span>
+            </button>
+          );
+        })}
+      </nav>
+
+      <div className="sidebar-scroll">
+        {/* ================= SITE TAB ================= */}
+        {tab === 'site' && (
+          <>
+            <section className="sidebar-section">
+              <h2 className="section-heading">Jurisdiction</h2>
+              <div className="segmented" role="radiogroup" aria-label="State regulations">
+                <button
+                  type="button"
+                  role="radio"
+                  aria-checked={plan.jurisdiction === 'MA'}
+                  className={`segmented-option ${plan.jurisdiction === 'MA' ? 'active' : ''}`}
+                  onClick={() => setJurisdiction('MA')}
+                >
+                  Massachusetts
+                </button>
+                <button
+                  type="button"
+                  role="radio"
+                  aria-checked={plan.jurisdiction === 'NH'}
+                  className={`segmented-option ${plan.jurisdiction === 'NH' ? 'active' : ''}`}
+                  onClick={() => setJurisdiction('NH')}
+                >
+                  New Hampshire
+                </button>
+              </div>
+              <p className="section-note">
+                <strong>{info.shortCode}</strong> ({info.nfpaEdition}). {info.summary}
+              </p>
+            </section>
+
+            <section className="sidebar-section">
+              <h2 className="section-heading">Maximum shell size</h2>
+              <select
+                className="select-field"
+                value={plan.maxShellSize}
+                onChange={(e) =>
+                  onUpdatePlan((prev) => ({
+                    ...prev,
+                    maxShellSize: Number(e.target.value) as ShellSize,
+                  }))
+                }
+                aria-label="Maximum shell diameter"
+              >
+                {SHELL_SIZES.map((s) => (
+                  <option key={s} value={s}>
+                    {formatShellSize(s)} aerial shell
+                  </option>
+                ))}
+              </select>
+
+              <label className="checkbox-row">
+                <input
+                  type="checkbox"
+                  checked={plan.autoSyncShellSize}
+                  onChange={(e) =>
+                    onUpdatePlan((prev) => {
+                      const auto = e.target.checked;
+                      const largest = getRackStats(prev.racks).largestCaliber;
+                      return {
+                        ...prev,
+                        autoSyncShellSize: auto,
+                        maxShellSize: auto && largest ? largest : prev.maxShellSize,
+                      };
+                    })
+                  }
+                />
+                <span>Auto-match largest placed rack</span>
+              </label>
+
+              <table className="distance-table" aria-label="Safety separation distances">
+                <thead>
+                  <tr>
+                    <th>Show</th>
+                    <th>Zone</th>
+                    <th style={{ textAlign: 'right' }}>Radius</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr>
+                    <td>
+                      <input
+                        type="checkbox"
+                        checked={plan.visibleRings.spectatorVertical}
+                        onChange={(e) => setRing('spectatorVertical', e.target.checked)}
+                        aria-label="Toggle spectator ring"
+                      />
+                    </td>
+                    <td>
+                      <span className="swatch" style={{ background: '#F59E0B' }} />
+                      Spectators (vertical)
+                    </td>
+                    <td className="num">{distances.spectatorVerticalFt} ft</td>
+                  </tr>
+                  <tr>
+                    <td>
+                      <input
+                        type="checkbox"
+                        checked={plan.visibleRings.specialHazards}
+                        onChange={(e) => setRing('specialHazards', e.target.checked)}
+                        aria-label="Toggle special hazards ring"
+                      />
+                    </td>
+                    <td>
+                      <span className="swatch" style={{ background: '#EF4444' }} />
+                      Special hazards (2x)
+                    </td>
+                    <td className="num">{distances.specialHazardsFt} ft</td>
+                  </tr>
+                  {plan.jurisdiction === 'NH' && (
+                    <>
+                      <tr>
+                        <td>
+                          <input
+                            type="checkbox"
+                            checked={plan.visibleRings.healthCare}
+                            onChange={(e) => setRing('healthCare', e.target.checked)}
+                            aria-label="Toggle health care ring"
+                          />
+                        </td>
+                        <td>
+                          <span className="swatch" style={{ background: '#A78BFA' }} />
+                          Health care / detention
+                        </td>
+                        <td className="num">{distances.healthCareDetentionFt} ft</td>
+                      </tr>
+                      <tr>
+                        <td>
+                          <input
+                            type="checkbox"
+                            checked={plan.visibleRings.nhTents}
+                            onChange={(e) => setRing('nhTents', e.target.checked)}
+                            aria-label="Toggle tents ring"
+                          />
+                        </td>
+                        <td>
+                          <span className="swatch" style={{ background: '#22D3EE' }} />
+                          Tents / shelters
+                        </td>
+                        <td className="num">{distances.tentsFt} ft</td>
+                      </tr>
+                      <tr>
+                        <td>
+                          <input
+                            type="checkbox"
+                            checked={plan.visibleRings.nhBuildingsRoads}
+                            onChange={(e) => setRing('nhBuildingsRoads', e.target.checked)}
+                            aria-label="Toggle buildings and roads ring"
+                          />
+                        </td>
+                        <td>
+                          <span className="swatch" style={{ background: '#38BDF8' }} />
+                          Buildings / highways
+                        </td>
+                        <td className="num">{distances.buildingsAndRoadsFt} ft</td>
+                      </tr>
+                    </>
+                  )}
+                  <tr>
+                    <td>
+                      <input
+                        type="checkbox"
+                        checked={plan.visibleRings.overheadCluster}
+                        onChange={(e) => setRing('overheadCluster', e.target.checked)}
+                        aria-label="Toggle overhead clearance ring"
+                      />
+                    </td>
+                    <td>
+                      <span className="swatch" style={{ background: '#FACC15' }} />
+                      Overhead / trees buffer
+                    </td>
+                    <td className="num">{distances.overheadClearanceFt} ft</td>
+                  </tr>
+                </tbody>
+              </table>
+              <p className="section-note tabular">
+                Secured diameter: {distances.securedDiameterFt} ft. Firing panel min:{' '}
+                {distances.firingPanelMinFt} ft. Ready box: {distances.readyBoxMinFt} ft upwind.
+              </p>
+            </section>
+
+            <section className="sidebar-section">
+              <div className="field-row">
+                <h2 className="section-heading">Show center</h2>
+                <button
+                  type="button"
+                  className="btn-secondary"
+                  onClick={() =>
+                    onUpdatePlan((prev) => ({ ...prev, centerLocked: !prev.centerLocked }))
+                  }
+                >
+                  {plan.centerLocked ? <Lock size={14} /> : <Unlock size={14} />}
+                  <span>{plan.centerLocked ? 'Locked' : 'Unlocked'}</span>
+                </button>
+              </div>
+              <div className="field-grid-2">
+                <label className="field-label">
+                  Latitude
+                  <input
+                    type="text"
+                    className="input-field tabular"
+                    value={latText}
+                    onChange={(e) => setLatText(e.target.value)}
+                    onBlur={applyManualCoords}
+                    placeholder={plan.center[1].toFixed(6)}
+                  />
+                </label>
+                <label className="field-label">
+                  Longitude
+                  <input
+                    type="text"
+                    className="input-field tabular"
+                    value={lngText}
+                    onChange={(e) => setLngText(e.target.value)}
+                    onBlur={applyManualCoords}
+                    placeholder={plan.center[0].toFixed(6)}
+                  />
+                </label>
+              </div>
+              <div className="field-grid-2">
+                <button
+                  type="button"
+                  className="btn-secondary"
+                  onClick={() => {
+                    setLatText(plan.center[1].toFixed(6));
+                    setLngText(plan.center[0].toFixed(6));
+                    applyManualCoords();
+                  }}
+                >
+                  Apply coords
+                </button>
+                <button
+                  type="button"
+                  className={`btn-secondary ${mode.kind === 'set-center' ? 'active' : ''}`}
+                  onClick={() =>
+                    onModeChange(
+                      mode.kind === 'set-center' ? { kind: 'pan' } : { kind: 'set-center' }
+                    )
+                  }
+                >
+                  <Crosshair size={14} />
+                  <span>Pick on map</span>
+                </button>
+              </div>
+            </section>
+
+            <section className="sidebar-section">
+              <h2 className="section-heading">Angled mortars (1/3 offset)</h2>
+              <label className="checkbox-row">
+                <input
+                  type="checkbox"
+                  checked={plan.angledEnabled}
+                  onChange={(e) =>
+                    onUpdatePlan((prev) => ({ ...prev, angledEnabled: e.target.checked }))
+                  }
+                />
+                <span>Show shifted fallout zone</span>
+              </label>
+              {plan.angledEnabled && (
+                <>
+                  <label className="field-label">
+                    Aim direction bearing ({Math.round(plan.aimBearingDeg)} deg)
+                    <input
+                      type="range"
+                      min={0}
+                      max={359}
+                      className="range-field"
+                      value={plan.aimBearingDeg}
+                      onChange={(e) =>
+                        onUpdatePlan((prev) => ({
+                          ...prev,
+                          aimBearingDeg: Number(e.target.value),
+                        }))
+                      }
+                    />
+                  </label>
+                  <div className="notice-box pass tabular">
+                    Rear spectator clearance: <strong>{distances.angledSpectatorFt} ft</strong>.
+                    Downrange fallout extends to{' '}
+                    <strong>
+                      {distances.spectatorVerticalFt +
+                        Math.max(0, distances.spectatorVerticalFt - distances.angledSpectatorFt)}{' '}
+                      ft
+                    </strong>
+                    .
+                  </div>
+                </>
+              )}
+              {distances.notes.map((n, i) => (
+                <div key={i} className="notice-box warn">
+                  {n}
+                </div>
+              ))}
+            </section>
+          </>
+        )}
+
+        {/* ================= RACKS TAB ================= */}
+        {tab === 'racks' && (
+          <>
+            <section className="sidebar-section">
+              <div className="stats-grid">
+                <div className="stat-cell">
+                  <div className="stat-label">Racks</div>
+                  <div className="stat-value">{stats.totalRacks}</div>
+                </div>
+                <div className="stat-cell">
+                  <div className="stat-label">Shots</div>
+                  <div className="stat-value">{stats.totalShots}</div>
+                </div>
+                <div className="stat-cell">
+                  <div className="stat-label">Max span</div>
+                  <div className="stat-value">{stats.maxOffsetFt} ft</div>
+                </div>
+              </div>
+
+              {spacingIssues.length > 0 ? (
+                <div
+                  className={`notice-box ${
+                    spacingIssues.some((i) => i.severity === 'overlap') ? 'fail' : 'warn'
+                  }`}
+                >
+                  <strong>{spacingIssues.length} spacing alert(s):</strong>{' '}
+                  {spacingIssues[0].message}
+                </div>
+              ) : (
+                plan.racks.length > 1 && (
+                  <div className="notice-box pass">
+                    All placed racks pass overlap and {plan.jurisdiction} parallel spacing checks.
+                  </div>
+                )
+              )}
+            </section>
+
+            <section className="sidebar-section">
+              <h2 className="section-heading">Quick 5-shot rack array</h2>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                {ARRAY_CALIBER_CHOICES.map((cal) => {
+                  const preset = getRackPreset(cal, plan.arrayConfig.tight3In);
+                  const count = plan.arrayConfig.counts[cal] ?? 0;
+                  return (
+                    <div key={cal} className="caliber-stepper-row">
+                      <div className="caliber-stepper-label">
+                        <span
+                          className="swatch"
+                          style={{ background: CALIBER_COLORS[cal].fill }}
+                        />
+                        <span>
+                          {formatShellSize(cal)}{' '}
+                          {preset.kind === 'drum' ? 'drum (1)' : '5-shot'}{' '}
+                          <span style={{ color: 'var(--text-muted)' }}>
+                            ({preset.lengthIn}x{preset.widthIn}")
+                          </span>
+                        </span>
+                      </div>
+                      <div className="stepper-controls">
+                        <button
+                          type="button"
+                          className="icon-btn"
+                          onClick={() => updateArrayCount(cal, -1)}
+                          aria-label={`Remove ${cal} inch rack`}
+                        >
+                          <Minus size={13} />
+                        </button>
+                        <span className="stepper-val">{count}</span>
+                        <button
+                          type="button"
+                          className="icon-btn"
+                          onClick={() => updateArrayCount(cal, 1)}
+                          aria-label={`Add ${cal} inch rack`}
+                        >
+                          <Plus size={13} />
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+
+              <label className="checkbox-row">
+                <input
+                  type="checkbox"
+                  checked={plan.arrayConfig.tight3In}
+                  onChange={(e) =>
+                    onUpdatePlan((prev) => ({
+                      ...prev,
+                      arrayConfig: { ...prev.arrayConfig, tight3In: e.target.checked },
+                    }))
+                  }
+                />
+                <span>Use tight 3" racks (22"x6" instead of 28"x7")</span>
+              </label>
+
+              <div className="field-grid-3">
+                <label className="field-label">
+                  Row gap ft
+                  <input
+                    type="number"
+                    min={0.5}
+                    step={0.5}
+                    className="input-field tabular"
+                    value={plan.arrayConfig.rowSpacingFt}
+                    onChange={(e) =>
+                      onUpdatePlan((prev) => ({
+                        ...prev,
+                        arrayConfig: {
+                          ...prev.arrayConfig,
+                          rowSpacingFt: Math.max(0.5, Number(e.target.value) || 3),
+                        },
+                      }))
+                    }
+                  />
+                </label>
+                <label className="field-label">
+                  Rack gap ft
+                  <input
+                    type="number"
+                    min={0.25}
+                    step={0.25}
+                    className="input-field tabular"
+                    value={plan.arrayConfig.colGapFt}
+                    onChange={(e) =>
+                      onUpdatePlan((prev) => ({
+                        ...prev,
+                        arrayConfig: {
+                          ...prev.arrayConfig,
+                          colGapFt: Math.max(0.25, Number(e.target.value) || 1),
+                        },
+                      }))
+                    }
+                  />
+                </label>
+                <label className="field-label">
+                  Per row
+                  <input
+                    type="number"
+                    min={1}
+                    max={20}
+                    className="input-field tabular"
+                    value={plan.arrayConfig.maxPerRow}
+                    onChange={(e) =>
+                      onUpdatePlan((prev) => ({
+                        ...prev,
+                        arrayConfig: {
+                          ...prev.arrayConfig,
+                          maxPerRow: Math.max(1, Math.min(20, Number(e.target.value) || 5)),
+                        },
+                      }))
+                    }
+                  />
+                </label>
+              </div>
+
+              <label className="field-label">
+                Array rotation ({Math.round(plan.arrayConfig.arrayBearingDeg)} deg)
+                <input
+                  type="range"
+                  min={0}
+                  max={359}
+                  className="range-field"
+                  value={plan.arrayConfig.arrayBearingDeg}
+                  onChange={(e) =>
+                    onUpdatePlan((prev) => ({
+                      ...prev,
+                      arrayConfig: {
+                        ...prev.arrayConfig,
+                        arrayBearingDeg: Number(e.target.value),
+                      },
+                    }))
+                  }
+                />
+              </label>
+
+              <div className="field-grid-2">
+                <button
+                  type="button"
+                  className="btn-primary"
+                  onClick={() => onGenerateArray(plan.arrayConfig)}
+                >
+                  Generate array
+                </button>
+                <button
+                  type="button"
+                  className={`btn-secondary ${mode.kind === 'place-rack' ? 'active' : ''}`}
+                  onClick={() =>
+                    onModeChange(
+                      mode.kind === 'place-rack' ? { kind: 'pan' } : { kind: 'place-rack' }
+                    )
+                  }
+                >
+                  <Plus size={14} />
+                  <span>Drop rack</span>
+                </button>
+              </div>
+            </section>
+
+            {selectedRack && (
+              <section className="sidebar-section">
+                <h2 className="section-heading">Selected rack: {selectedRack.label}</h2>
+                <div className="field-grid-2">
+                  <label className="field-label">
+                    Label
+                    <input
+                      type="text"
+                      className="input-field"
+                      value={selectedRack.label}
+                      onChange={(e) =>
+                        onUpdateRack(selectedRack.id, { label: e.target.value })
+                      }
+                    />
+                  </label>
+                  <label className="field-label">
+                    Caliber
+                    <select
+                      className="select-field"
+                      value={selectedRack.caliber}
+                      onChange={(e) => {
+                        const cal = Number(e.target.value) as ShellSize;
+                        const preset = getRackPreset(cal, plan.arrayConfig.tight3In);
+                        onUpdateRack(selectedRack.id, {
+                          caliber: cal,
+                          kind: preset.kind,
+                          shots: preset.shots,
+                          lengthIn: preset.lengthIn,
+                          widthIn: preset.widthIn,
+                        });
+                      }}
+                    >
+                      {SHELL_SIZES.map((s) => (
+                        <option key={s} value={s}>
+                          {formatShellSize(s)}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                </div>
+
+                <div className="field-grid-2">
+                  <label className="field-label">
+                    Type
+                    <select
+                      className="select-field"
+                      value={selectedRack.kind}
+                      onChange={(e) =>
+                        onUpdateRack(selectedRack.id, {
+                          kind: e.target.value as RackKind,
+                          shots: e.target.value === 'drum' ? 1 : 5,
+                        })
+                      }
+                    >
+                      <option value="rack-5">5-shot rack</option>
+                      <option value="drum">24 in. sand drum</option>
+                      <option value="custom">Custom footprint</option>
+                    </select>
+                  </label>
+                  <label className="field-label">
+                    Shots
+                    <input
+                      type="number"
+                      min={1}
+                      max={20}
+                      className="input-field tabular"
+                      value={selectedRack.shots}
+                      onChange={(e) =>
+                        onUpdateRack(selectedRack.id, {
+                          shots: Math.max(1, Math.min(20, Number(e.target.value) || 1)),
+                        })
+                      }
+                    />
+                  </label>
+                </div>
+
+                <div className="field-grid-2">
+                  <label className="field-label">
+                    Length (in.)
+                    <input
+                      type="number"
+                      min={6}
+                      step={0.5}
+                      className="input-field tabular"
+                      value={selectedRack.lengthIn}
+                      onChange={(e) =>
+                        onUpdateRack(selectedRack.id, {
+                          lengthIn: Math.max(6, Number(e.target.value) || 24),
+                        })
+                      }
+                    />
+                  </label>
+                  <label className="field-label">
+                    Width (in.)
+                    <input
+                      type="number"
+                      min={4}
+                      step={0.5}
+                      className="input-field tabular"
+                      value={selectedRack.widthIn}
+                      onChange={(e) =>
+                        onUpdateRack(selectedRack.id, {
+                          widthIn: Math.max(4, Number(e.target.value) || 7),
+                        })
+                      }
+                    />
+                  </label>
+                </div>
+
+                <label className="field-label">
+                  Rotation ({Math.round(selectedRack.bearingDeg)} deg)
+                  <input
+                    type="range"
+                    min={0}
+                    max={359}
+                    className="range-field"
+                    value={selectedRack.bearingDeg}
+                    onChange={(e) =>
+                      onUpdateRack(selectedRack.id, {
+                        bearingDeg: Number(e.target.value),
+                      })
+                    }
+                  />
+                </label>
+
+                <div className="field-grid-2">
+                  <label className="field-label">
+                    East offset (ft)
+                    <input
+                      type="number"
+                      step={0.5}
+                      className="input-field tabular"
+                      value={selectedRack.offsetEastFt}
+                      onChange={(e) =>
+                        onUpdateRack(selectedRack.id, {
+                          offsetEastFt: Number(e.target.value) || 0,
+                        })
+                      }
+                    />
+                  </label>
+                  <label className="field-label">
+                    North offset (ft)
+                    <input
+                      type="number"
+                      step={0.5}
+                      className="input-field tabular"
+                      value={selectedRack.offsetNorthFt}
+                      onChange={(e) =>
+                        onUpdateRack(selectedRack.id, {
+                          offsetNorthFt: Number(e.target.value) || 0,
+                        })
+                      }
+                    />
+                  </label>
+                </div>
+
+                <div className="field-grid-2">
+                  <button
+                    type="button"
+                    className="btn-secondary"
+                    onClick={() => onDuplicateRack(selectedRack.id)}
+                  >
+                    <Copy size={14} />
+                    <span>Duplicate</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="btn-danger"
+                    onClick={() => onDeleteRack(selectedRack.id)}
+                  >
+                    <Trash2 size={14} />
+                    <span>Delete</span>
+                  </button>
+                </div>
+              </section>
+            )}
+
+            <section className="sidebar-section">
+              <h2 className="section-heading">Placed racks ({plan.racks.length})</h2>
+              <p className="section-note">Click any rack to edit, or drag directly on the map.</p>
+              <div className="item-list">
+                {plan.racks.map((r) => (
+                  <div
+                    key={r.id}
+                    className={`list-item ${r.id === selectedRackId ? 'selected' : ''}`}
+                    onClick={() => onSelectRack(r.id)}
+                    role="button"
+                    tabIndex={0}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' || e.key === ' ') onSelectRack(r.id);
+                    }}
+                  >
+                    <div className="list-item-main">
+                      <span className="list-item-title">
+                        <span
+                          className="swatch"
+                          style={{ background: CALIBER_COLORS[r.caliber].fill }}
+                        />
+                        {r.label}
+                      </span>
+                      <span className="list-item-sub tabular">
+                        {formatShellSize(r.caliber)} · {r.shots} shot · {r.lengthIn}"x{r.widthIn}"
+                      </span>
+                    </div>
+                    <span className="list-item-sub tabular">{Math.round(r.bearingDeg)}°</span>
+                  </div>
+                ))}
+              </div>
+            </section>
+          </>
+        )}
+
+        {/* ================= MARKERS TAB ================= */}
+        {tab === 'markers' && (
+          <>
+            <section className="sidebar-section">
+              <h2 className="section-heading">Add clearance marker</h2>
+              <p className="section-note">
+                Drop a marker on the map or add at its standard offset, then drag to adjust.
+              </p>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                {(Object.keys(MARKER_META) as MarkerType[]).map((mType) => {
+                  const meta = MARKER_META[mType];
+                  const active =
+                    mode.kind === 'place-marker' && mode.markerType === mType;
+                  return (
+                    <div key={mType} className="caliber-stepper-row">
+                      <div className="caliber-stepper-label">
+                        <span className="swatch" style={{ background: meta.color }} />
+                        <span>{meta.label}</span>
+                      </div>
+                      <div className="stepper-controls">
+                        <button
+                          type="button"
+                          className={`btn-secondary ${active ? 'active' : ''}`}
+                          style={{ height: 30, padding: '0 8px' }}
+                          onClick={() =>
+                            onModeChange(
+                              active ? { kind: 'pan' } : { kind: 'place-marker', markerType: mType }
+                            )
+                          }
+                        >
+                          Pick
+                        </button>
+                        <button
+                          type="button"
+                          className="icon-btn"
+                          onClick={() => onAddMarkerAtOffset(mType)}
+                          title={`Add ${meta.label} near show center`}
+                        >
+                          <Plus size={14} />
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </section>
+
+            <section className="sidebar-section">
+              <h2 className="section-heading">Placed markers ({plan.markers.length})</h2>
+              {plan.markers.length === 0 ? (
+                <p className="section-note">No exposure or equipment markers placed yet.</p>
+              ) : (
+                <div className="item-list" style={{ maxHeight: 320 }}>
+                  {plan.markers.map((m) => {
+                    const meta = MARKER_META[m.type];
+                    const dFt = distanceToNearestRackFt(plan.center, plan.racks, m.lngLat);
+                    let required = 0;
+                    if (m.type === 'firing-panel') required = distances.firingPanelMinFt;
+                    if (m.type === 'ready-box') required = distances.readyBoxMinFt;
+                    if (m.type === 'overhead') required = distances.overheadClearanceFt;
+                    if (m.type === 'spectator') {
+                      required = plan.angledEnabled
+                        ? distances.angledSpectatorFt
+                        : distances.spectatorVerticalFt;
+                    }
+                    if (m.type === 'building') required = distances.buildingsAndRoadsFt ?? 0;
+                    if (m.type === 'hazard') required = distances.specialHazardsFt;
+
+                    const pass = required === 0 || dFt >= required;
+                    return (
+                      <div key={m.id} className="list-item" style={{ cursor: 'default' }}>
+                        <div className="list-item-main" style={{ flex: 1 }}>
+                          <input
+                            type="text"
+                            className="input-field"
+                            style={{ height: 28, padding: '0 6px' }}
+                            value={m.label}
+                            onChange={(e) => onRenameMarker(m.id, e.target.value)}
+                            aria-label="Marker label"
+                          />
+                          <span className="list-item-sub tabular">
+                            <span className="swatch" style={{ background: meta.color }} />
+                            {Math.round(dFt)} ft from nearest rack
+                            {required > 0 ? ` (min ${required} ft)` : ''}
+                          </span>
+                        </div>
+                        <span className={`status-text ${required === 0 ? '' : pass ? 'pass' : 'fail'}`}>
+                          {required === 0 ? 'Ref' : pass ? 'Pass' : 'Check'}
+                        </span>
+                        <button
+                          type="button"
+                          className="icon-btn"
+                          onClick={() => onDeleteMarker(m.id)}
+                          aria-label={`Delete ${m.label}`}
+                        >
+                          <Trash2 size={13} />
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </section>
+
+            <section className="sidebar-section">
+              <div className="field-row">
+                <h2 className="section-heading">Measurements ({plan.measurements.length})</h2>
+                {plan.measurements.length > 0 && (
+                  <button
+                    type="button"
+                    className="btn-secondary"
+                    style={{ height: 28, padding: '0 8px' }}
+                    onClick={onClearMeasurements}
+                  >
+                    Clear all
+                  </button>
+                )}
+              </div>
+              {plan.measurements.length === 0 ? (
+                <p className="section-note">Use the Measure button in the top bar to log distances.</p>
+              ) : (
+                <div className="item-list">
+                  {plan.measurements.map((seg) => {
+                    let total = 0;
+                    for (let i = 1; i < seg.points.length; i++) {
+                      total += distanceFeet(seg.points[i - 1], seg.points[i]);
+                    }
+                    const brg =
+                      seg.points.length >= 2
+                        ? Math.round(
+                            bearingDegrees(seg.points[0], seg.points[seg.points.length - 1])
+                          )
+                        : 0;
+                    return (
+                      <div key={seg.id} className="list-item" style={{ cursor: 'default' }}>
+                        <div className="list-item-main">
+                          <span className="list-item-title">{seg.label}</span>
+                          <span className="list-item-sub tabular">
+                            {Math.round(total)} ft · bearing {brg} deg
+                          </span>
+                        </div>
+                        <button
+                          type="button"
+                          className="icon-btn"
+                          onClick={() => onDeleteMeasurement(seg.id)}
+                          aria-label={`Delete measurement ${seg.label}`}
+                        >
+                          <Trash2 size={13} />
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </section>
+          </>
+        )}
+
+        {/* ================= EXPORT TAB ================= */}
+        {tab === 'export' && (
+          <>
+            <section className="sidebar-section">
+              <h2 className="section-heading">Show details</h2>
+              <label className="field-label">
+                Show / site name
+                <input
+                  type="text"
+                  className="input-field"
+                  value={plan.siteName}
+                  onChange={(e) =>
+                    onUpdatePlan((prev) => ({ ...prev, siteName: e.target.value }))
+                  }
+                />
+              </label>
+              <div className="field-grid-2">
+                <label className="field-label">
+                  Show date
+                  <input
+                    type="date"
+                    className="input-field tabular"
+                    value={plan.showDate}
+                    onChange={(e) =>
+                      onUpdatePlan((prev) => ({ ...prev, showDate: e.target.value }))
+                    }
+                  />
+                </label>
+                <label className="field-label">
+                  Operator / company
+                  <input
+                    type="text"
+                    className="input-field"
+                    value={plan.operatorName}
+                    onChange={(e) =>
+                      onUpdatePlan((prev) => ({ ...prev, operatorName: e.target.value }))
+                    }
+                  />
+                </label>
+              </div>
+              <label className="field-label">
+                Notes
+                <textarea
+                  className="textarea-field"
+                  value={plan.notes}
+                  onChange={(e) =>
+                    onUpdatePlan((prev) => ({ ...prev, notes: e.target.value }))
+                  }
+                  placeholder="Parking access, wind notes, barrier locations, Dig Safe ticket..."
+                />
+              </label>
+            </section>
+
+            <section className="sidebar-section">
+              <h2 className="section-heading">Permit diagrams</h2>
+              <button
+                type="button"
+                className="btn-primary"
+                disabled={exportBusy}
+                onClick={onExportPdf}
+              >
+                <FileText size={15} />
+                <span>{exportBusy ? 'Generating...' : 'Export PDF packet (2-page)'}</span>
+              </button>
+              <div className="field-grid-2">
+                <button
+                  type="button"
+                  className="btn-secondary"
+                  disabled={exportBusy}
+                  onClick={onExportPng}
+                >
+                  <Download size={14} />
+                  <span>Export PNG</span>
+                </button>
+                <button
+                  type="button"
+                  className="btn-secondary"
+                  onClick={() => window.print()}
+                >
+                  <Printer size={14} />
+                  <span>Print map</span>
+                </button>
+              </div>
+              {exportMessage && <div className="notice-box">{exportMessage}</div>}
+            </section>
+
+            <section className="sidebar-section">
+              <h2 className="section-heading">Local plan file</h2>
+              <div className="field-grid-2">
+                <button type="button" className="btn-secondary" onClick={onSaveJson}>
+                  <Save size={14} />
+                  <span>Save .json</span>
+                </button>
+                <button
+                  type="button"
+                  className="btn-secondary"
+                  onClick={() => fileInputRef.current?.click()}
+                >
+                  <FolderOpen size={14} />
+                  <span>Load .json</span>
+                </button>
+              </div>
+              <input
+                ref={fileInputRef}
+                type="file"
+                accept=".json,application/json"
+                style={{ display: 'none' }}
+                onChange={(e) => {
+                  const file = e.target.files?.[0];
+                  if (file) onLoadJson(file);
+                  e.target.value = '';
+                }}
+              />
+              <button type="button" className="btn-danger" onClick={onResetPlan}>
+                <RotateCcw size={14} />
+                <span>Reset to default site</span>
+              </button>
+            </section>
+
+            <section className="sidebar-section">
+              <h2 className="section-heading">{info.name} permit checklist</h2>
+              <p className="section-note">{info.leadTimeSummary}</p>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                {info.checklist.map((item) => (
+                  <div key={item.id} className="checklist-item">
+                    <span className="checklist-title">{item.title}</span>
+                    <span className="checklist-detail">{item.detail}</span>
+                    <span className="checklist-cite">{item.citation}</span>
+                  </div>
+                ))}
+              </div>
+            </section>
+          </>
+        )}
+      </div>
+    </aside>
+  );
+}
