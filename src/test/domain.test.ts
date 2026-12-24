@@ -17,9 +17,11 @@ import {
 import {
   buildSafetyEnvelope,
   createAngledFalloutGeometry,
+  createMarkerOutlineFeatures,
   distanceFeet,
   evaluateMarkerCompliance,
   getGroupRotationHandleGeometry,
+  getMarkerOutlineRadiusFt,
   localFeetToLngLat,
   rackGroupToGeoJSON,
   rackToGeoJSON,
@@ -420,5 +422,84 @@ describe('Dynamic rack-aware safety zone envelopes', () => {
     });
     expect(failCheck.pass).toBe(false);
     expect(failCheck.requiredFt).toBe(280);
+  });
+});
+
+describe('Clearance marker distance outlines', () => {
+  const center: [number, number] = [-71.3292, 42.6336];
+
+  it('returns correct outline radii across MA and NH marker types and custom overrides', () => {
+    const maPlan = {
+      center,
+      jurisdiction: 'MA' as const,
+      maxShellSize: 4 as const,
+      autoSyncShellSize: false,
+      rackGroups: [],
+      racks: [],
+    };
+    expect(getMarkerOutlineRadiusFt(maPlan, { type: 'firing-panel' })).toBe(75);
+    expect(getMarkerOutlineRadiusFt(maPlan, { type: 'ready-box' })).toBe(25);
+    expect(getMarkerOutlineRadiusFt(maPlan, { type: 'overhead' })).toBe(25);
+    expect(getMarkerOutlineRadiusFt(maPlan, { type: 'spectator' })).toBe(280);
+    expect(getMarkerOutlineRadiusFt(maPlan, { type: 'building' })).toBe(280);
+    expect(getMarkerOutlineRadiusFt(maPlan, { type: 'hazard' })).toBe(560);
+    expect(
+      getMarkerOutlineRadiusFt(maPlan, { type: 'overhead', customRadiusFt: 45 })
+    ).toBe(45);
+
+    const nhPlan = {
+      ...maPlan,
+      jurisdiction: 'NH' as const,
+      maxShellSize: 2 as const,
+    };
+    expect(getMarkerOutlineRadiusFt(nhPlan, { type: 'spectator' })).toBe(200);
+    expect(getMarkerOutlineRadiusFt(nhPlan, { type: 'building' })).toBe(200);
+    expect(getMarkerOutlineRadiusFt(nhPlan, { type: 'hazard' })).toBe(400);
+  });
+
+  it('builds outline circles and labels honoring master/per-marker toggles and pass status', () => {
+    const g4 = createStrappedGroup(4, { offsetEastFt: 0, offsetNorthFt: 0 });
+    const base = {
+      center,
+      jurisdiction: 'MA' as const,
+      maxShellSize: 4 as const,
+      autoSyncShellSize: true,
+      rackGroups: [g4],
+      racks: [],
+      markers: [
+        {
+          id: 'm1',
+          type: 'firing-panel' as const,
+          label: 'Firing Panel 1',
+          lngLat: localFeetToLngLat(center, 0, -90), // Pass (>= 75 ft)
+          showOutline: true,
+        },
+        {
+          id: 'm2',
+          type: 'ready-box' as const,
+          label: 'Ready Box 1',
+          lngLat: localFeetToLngLat(center, 10, 0), // Fail (< 25 ft)
+          showOutline: true,
+        },
+        {
+          id: 'm3',
+          type: 'overhead' as const,
+          label: 'Overhead 1',
+          lngLat: localFeetToLngLat(center, 40, 0),
+          showOutline: false,
+        },
+      ],
+    };
+
+    const res = createMarkerOutlineFeatures({ ...base, showMarkerOutlines: true });
+    expect(res.outlineFeatures).toHaveLength(2);
+    expect(res.labelFeatures).toHaveLength(2);
+    expect(res.outlineFeatures[0].properties?.pass).toBe(true);
+    expect(res.outlineFeatures[1].properties?.pass).toBe(false);
+    expect(res.labelFeatures[0].properties?.text).toBe('Firing Panel 1 (75 ft)');
+
+    const hidden = createMarkerOutlineFeatures({ ...base, showMarkerOutlines: false });
+    expect(hidden.outlineFeatures).toHaveLength(0);
+    expect(hidden.labelFeatures).toHaveLength(0);
   });
 });

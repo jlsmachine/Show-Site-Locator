@@ -343,6 +343,7 @@ export function App() {
               type,
               label: `${MARKER_META[type].label} ${count}`,
               lngLat,
+              showOutline: true,
             },
           ],
         };
@@ -366,6 +367,18 @@ export function App() {
       updatePlan((prev) => ({
         ...prev,
         markers: prev.markers.map((m) => (m.id === id ? { ...m, lngLat } : m)),
+      }));
+    },
+    [updatePlan]
+  );
+
+  const handleToggleMarkerOutline = useCallback(
+    (id: string) => {
+      updatePlan((prev) => ({
+        ...prev,
+        markers: prev.markers.map((m) =>
+          m.id === id ? { ...m, showOutline: m.showOutline === false ? true : false } : m
+        ),
       }));
     },
     [updatePlan]
@@ -583,6 +596,7 @@ export function App() {
         onDuplicateRack={handleDuplicateRack}
         onDeleteRack={handleDeleteRack}
         onAddMarkerAtOffset={handleAddMarkerAtOffset}
+        onToggleMarkerOutline={handleToggleMarkerOutline}
         onDeleteMarker={handleDeleteMarker}
         onRenameMarker={handleRenameMarker}
         onDeleteMeasurement={handleDeleteMeasurement}

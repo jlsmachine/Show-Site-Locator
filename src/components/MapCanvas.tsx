@@ -31,6 +31,7 @@ import {
 import {
   bearingDegrees,
   buildSafetyEnvelope,
+  createMarkerOutlineFeatures,
   distanceFeet,
   getAllPositionsBoundsFt,
   getGroupRotationHandleGeometry,
@@ -148,6 +149,8 @@ function ensureOverlayLayers(map: maplibregl.Map) {
     'angled-fallout',
     'angled-arrow',
     'overhead-cluster',
+    'marker-outlines',
+    'marker-outline-labels',
     'rack-groups',
     'rack-group-labels',
     'rack-straps',
@@ -211,6 +214,50 @@ function ensureOverlayLayers(map: maplibregl.Map) {
   }
 
   addFillLine('overhead-cluster', '#FACC15', 0.05, '#FACC15', 1.5, [2, 3]);
+
+  // Per-marker distance outlines (color-coded; red when intruding on a rack)
+  if (!map.getLayer('marker-outlines-fill')) {
+    map.addLayer({
+      id: 'marker-outlines-fill',
+      type: 'fill',
+      source: 'marker-outlines',
+      paint: {
+        'fill-color': ['case', ['boolean', ['get', 'pass'], true], ['get', 'color'], '#EF4444'],
+        'fill-opacity': ['case', ['boolean', ['get', 'pass'], true], 0.06, 0.14],
+      },
+    });
+  }
+  if (!map.getLayer('marker-outlines-line')) {
+    map.addLayer({
+      id: 'marker-outlines-line',
+      type: 'line',
+      source: 'marker-outlines',
+      paint: {
+        'line-color': ['case', ['boolean', ['get', 'pass'], true], ['get', 'color'], '#EF4444'],
+        'line-width': ['case', ['boolean', ['get', 'pass'], true], 2, 2.5],
+        'line-dasharray': [4, 3],
+      },
+    });
+  }
+  if (!map.getLayer('marker-outline-labels-text')) {
+    map.addLayer({
+      id: 'marker-outline-labels-text',
+      type: 'symbol',
+      source: 'marker-outline-labels',
+      layout: {
+        'text-field': ['get', 'text'],
+        'text-size': 11,
+        'text-anchor': 'top',
+        'text-offset': [0, 0.3],
+        'text-allow-overlap': true,
+      },
+      paint: {
+        'text-color': ['get', 'color'],
+        'text-halo-color': '#0F141A',
+        'text-halo-width': 2,
+      },
+    });
+  }
 
   // 12 ft wood-strapped group hit footprint
   if (!map.getLayer('rack-groups-fill')) {
@@ -426,6 +473,7 @@ export const MapCanvas = forwardRef<MapCanvasHandle, MapCanvasProps>(function Ma
   const onGroupRotateRef = useRef(onGroupRotate);
   selectedGroupIdRef.current = selectedGroupId;
   onGroupRotateRef.current = onGroupRotate;
+  const activeMarkerDragIdRef = useRef<string | null>(null);
   const siteMarkersRef = useRef<Map<string, maplibregl.Marker>>(new Map());
   const dragRef = useRef<{
     kind: 'group' | 'rack';
@@ -595,6 +643,17 @@ export const MapCanvas = forwardRef<MapCanvasHandle, MapCanvasProps>(function Ma
     } else {
       setSourceData(map, 'overhead-cluster', emptyFC());
     }
+
+    // Per-marker distance outlines
+    const markerOutlines = createMarkerOutlineFeatures(p);
+    setSourceData(map, 'marker-outlines', {
+      type: 'FeatureCollection',
+      features: markerOutlines.outlineFeatures,
+    });
+    setSourceData(map, 'marker-outline-labels', {
+      type: 'FeatureCollection',
+      features: markerOutlines.labelFeatures,
+    });
 
     // Strapped groups + wood strapping rails + expanded racks
     const groupFeatures: Feature<Polygon>[] = [];
@@ -1023,6 +1082,8 @@ export const MapCanvas = forwardRef<MapCanvasHandle, MapCanvasProps>(function Ma
     plan.visibleRings,
     plan.rackGroups,
     plan.racks,
+    plan.markers,
+    plan.showMarkerOutlines,
     plan.measurements,
     selectedGroupId,
     selectedRackId,
@@ -1114,13 +1175,23 @@ export const MapCanvas = forwardRef<MapCanvasHandle, MapCanvasProps>(function Ma
         existing = new maplibregl.Marker({ element: el, draggable: true })
           .setLngLat(m.lngLat)
           .addTo(map);
+        existing.on('dragstart', () => {
+          activeMarkerDragIdRef.current = m.id;
+        });
+        existing.on('drag', () => {
+          const ll = existing!.getLngLat();
+          onMarkerMove(m.id, [ll.lng, ll.lat]);
+        });
         existing.on('dragend', () => {
+          activeMarkerDragIdRef.current = null;
           const ll = existing!.getLngLat();
           onMarkerMove(m.id, [ll.lng, ll.lat]);
         });
         siteMarkersRef.current.set(m.id, existing);
       } else {
-        existing.setLngLat(m.lngLat);
+        if (activeMarkerDragIdRef.current !== m.id) {
+          existing.setLngLat(m.lngLat);
+        }
         const el = existing.getElement();
         el.title = `${m.label} (drag to move)`;
       }

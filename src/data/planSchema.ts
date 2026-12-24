@@ -25,6 +25,10 @@ export interface SiteMarker {
   type: MarkerType;
   label: string;
   lngLat: [number, number];
+  /** Show geodesic distance outline ring around this marker (defaults to true). */
+  showOutline?: boolean;
+  /** Optional custom outline radius override in feet. */
+  customRadiusFt?: number;
 }
 
 export interface MeasurementSegment {
@@ -57,6 +61,7 @@ export interface SitePlanState {
   aimBearingDeg: number;
   basemap: BasemapId;
   showLabelsOverlay: boolean;
+  showMarkerOutlines: boolean;
   visibleRings: VisibleRings;
   /** Wood-strapped side-by-side mortar rack groups (default 12 ft strapping). */
   rackGroups: RackGroup[];
@@ -135,6 +140,7 @@ export function createDefaultPlanState(): SitePlanState {
     aimBearingDeg: 0,
     basemap: 'esri',
     showLabelsOverlay: true,
+    showMarkerOutlines: true,
     visibleRings: {
       spectatorVertical: true,
       specialHazards: true,
@@ -224,6 +230,8 @@ export function parsePlanJson(
       : defaults.basemap,
     showLabelsOverlay:
       typeof obj.showLabelsOverlay === 'boolean' ? obj.showLabelsOverlay : true,
+    showMarkerOutlines:
+      typeof obj.showMarkerOutlines === 'boolean' ? obj.showMarkerOutlines : true,
     visibleRings:
       obj.visibleRings && typeof obj.visibleRings === 'object'
         ? { ...defaults.visibleRings, ...(obj.visibleRings as Partial<VisibleRings>) }

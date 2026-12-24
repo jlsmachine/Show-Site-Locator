@@ -8,7 +8,7 @@ import {
   polygon,
   featureCollection,
 } from '@turf/helpers';
-import type { Feature, LineString, MultiPolygon, Polygon } from 'geojson';
+import type { Feature, LineString, MultiPolygon, Point, Polygon } from 'geojson';
 import {
   STRAP_WIDTH_IN,
   expandGroupToRacks,
@@ -22,7 +22,7 @@ import {
   type SafetyDistances,
   type ShellSize,
 } from '../data/regulations';
-import type { SiteMarker } from '../data/planSchema';
+import { MARKER_META, type SiteMarker } from '../data/planSchema';
 
 export const FT_TO_M = 0.3048;
 export const IN_TO_FT = 1 / 12;
@@ -699,21 +699,52 @@ export interface MarkerComplianceResult {
 }
 
 /**
+ * Returns the geodesic distance outline radius (ft) for a clearance marker
+ * under the current jurisdiction, shell size, and angled-mortar mode.
+ */
+export function getMarkerOutlineRadiusFt(
+  plan: SafetyEnvelopePlanInput,
+  marker: Pick<SiteMarker, 'type' | 'customRadiusFt'>
+): number {
+  if (marker.customRadiusFt !== undefined && marker.customRadiusFt > 0) {
+    return marker.customRadiusFt;
+  }
+  const d = getSafetyDistances(plan.jurisdiction, plan.maxShellSize);
+  switch (marker.type) {
+    case 'firing-panel':
+      return d.firingPanelMinFt;
+    case 'ready-box':
+      return d.readyBoxMinFt;
+    case 'overhead':
+      return d.overheadClearanceFt;
+    case 'spectator':
+      return plan.angledEnabled ? d.angledSpectatorFt : d.spectatorVerticalFt;
+    case 'building':
+      return d.buildingsAndRoadsFt ?? d.spectatorVerticalFt;
+    case 'hazard':
+      return d.specialHazardsFt;
+  }
+}
+
+/**
  * Evaluates a clearance marker against EVERY placed group and standalone rack/drum,
  * returning the nearest rack distance, controlling required clearance, and pass/check status.
  */
 export function evaluateMarkerCompliance(
   plan: SafetyEnvelopePlanInput,
-  marker: Pick<SiteMarker, 'type' | 'lngLat'>
+  marker: Pick<SiteMarker, 'type' | 'lngLat' | 'customRadiusFt'>
 ): MarkerComplianceResult {
   const requiredFor = (d: SafetyDistances): number => {
+    if (marker.customRadiusFt !== undefined && marker.customRadiusFt > 0) {
+      return marker.customRadiusFt;
+    }
     if (marker.type === 'firing-panel') return d.firingPanelMinFt;
     if (marker.type === 'ready-box') return d.readyBoxMinFt;
     if (marker.type === 'overhead') return d.overheadClearanceFt;
     if (marker.type === 'spectator') {
       return plan.angledEnabled ? d.angledSpectatorFt : d.spectatorVerticalFt;
     }
-    if (marker.type === 'building') return d.buildingsAndRoadsFt ?? 0;
+    if (marker.type === 'building') return d.buildingsAndRoadsFt ?? d.spectatorVerticalFt;
     if (marker.type === 'hazard') return d.specialHazardsFt;
     return 0;
   };
@@ -775,4 +806,55 @@ export function evaluateMarkerCompliance(
     worstSourceLabel,
     pass: requiredFt === 0 || worstMargin >= 0,
   };
+}
+
+/**
+ * Builds geodesic distance outline circle polygons and top-edge labels
+ * for every visible clearance marker on the map.
+ */
+export function createMarkerOutlineFeatures(
+  plan: SafetyEnvelopePlanInput & {
+    markers: SiteMarker[];
+    showMarkerOutlines?: boolean;
+  }
+): {
+  outlineFeatures: Feature<Polygon>[];
+  labelFeatures: Feature<Point>[];
+} {
+  const outlineFeatures: Feature<Polygon>[] = [];
+  const labelFeatures: Feature<Point>[] = [];
+
+  if (plan.showMarkerOutlines === false) {
+    return { outlineFeatures, labelFeatures };
+  }
+
+  for (const m of plan.markers) {
+    if (m.showOutline === false) continue;
+    const radiusFt = getMarkerOutlineRadiusFt(plan, m);
+    if (radiusFt <= 0) continue;
+
+    const check = evaluateMarkerCompliance(plan, m);
+    const meta = MARKER_META[m.type];
+    const circle = createSafetyCircle(m.lngLat, radiusFt, 96);
+    circle.properties = {
+      id: m.id,
+      color: meta.color,
+      pass: check.pass,
+      radiusFt,
+    };
+    outlineFeatures.push(circle);
+
+    const labelPt = localFeetToLngLat(m.lngLat, 0, -radiusFt);
+    labelFeatures.push({
+      type: 'Feature',
+      properties: {
+        id: m.id,
+        text: `${m.label} (${Math.round(radiusFt)} ft)`,
+        color: check.pass ? meta.color : '#FCA5A5',
+      },
+      geometry: { type: 'Point', coordinates: labelPt },
+    });
+  }
+
+  return { outlineFeatures, labelFeatures };
 }

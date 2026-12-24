@@ -1,5 +1,6 @@
 import { useRef, useState } from 'react';
 import {
+  CircleDashed,
   Copy,
   Crosshair,
   Download,
@@ -50,6 +51,7 @@ import {
   bearingDegrees,
   distanceFeet,
   evaluateMarkerCompliance,
+  getMarkerOutlineRadiusFt,
 } from '../geo/geometry';
 import type { InteractionMode } from './TopBar';
 
@@ -77,6 +79,7 @@ interface SidebarProps {
   onDuplicateRack: (id: string) => void;
   onDeleteRack: (id: string) => void;
   onAddMarkerAtOffset: (type: MarkerType) => void;
+  onToggleMarkerOutline: (id: string) => void;
   onDeleteMarker: (id: string) => void;
   onRenameMarker: (id: string, label: string) => void;
   onDeleteMeasurement: (id: string) => void;
@@ -115,6 +118,7 @@ export function Sidebar({
   onDuplicateRack,
   onDeleteRack,
   onAddMarkerAtOffset,
+  onToggleMarkerOutline,
   onDeleteMarker,
   onRenameMarker,
   onDeleteMeasurement,
@@ -1374,7 +1378,12 @@ export function Sidebar({
                     <div key={mType} className="caliber-stepper-row">
                       <div className="caliber-stepper-label">
                         <span className="swatch" style={{ background: meta.color }} />
-                        <span>{meta.label}</span>
+                        <span>
+                          {meta.label}{' '}
+                          <span style={{ color: 'var(--text-muted)' }}>
+                            ({Math.round(getMarkerOutlineRadiusFt(plan, { type: mType }))} ft)
+                          </span>
+                        </span>
                       </div>
                       <div className="stepper-controls">
                         <button
@@ -1405,7 +1414,22 @@ export function Sidebar({
             </section>
 
             <section className="sidebar-section">
-              <h2 className="section-heading">Placed markers ({plan.markers.length})</h2>
+              <div className="field-row">
+                <h2 className="section-heading">Placed markers ({plan.markers.length})</h2>
+                <label className="checkbox-row" style={{ fontSize: 12 }}>
+                  <input
+                    type="checkbox"
+                    checked={plan.showMarkerOutlines}
+                    onChange={(e) =>
+                      onUpdatePlan((prev) => ({
+                        ...prev,
+                        showMarkerOutlines: e.target.checked,
+                      }))
+                    }
+                  />
+                  <span>Show outlines</span>
+                </label>
+              </div>
               {plan.markers.length === 0 ? (
                 <p className="section-note">No exposure or equipment markers placed yet.</p>
               ) : (
@@ -1439,6 +1463,24 @@ export function Sidebar({
                         >
                           {check.requiredFt === 0 ? 'Ref' : check.pass ? 'Pass' : 'Check'}
                         </span>
+                        <button
+                          type="button"
+                          className="icon-btn"
+                          onClick={() => onToggleMarkerOutline(m.id)}
+                          aria-label={`${m.showOutline === false ? 'Show' : 'Hide'} distance outline for ${m.label}`}
+                          title={
+                            m.showOutline === false
+                              ? 'Show distance outline ring'
+                              : 'Hide distance outline ring'
+                          }
+                          style={
+                            m.showOutline !== false && plan.showMarkerOutlines
+                              ? { borderColor: meta.color, color: meta.color }
+                              : undefined
+                          }
+                        >
+                          <CircleDashed size={13} />
+                        </button>
                         <button
                           type="button"
                           className="icon-btn"
