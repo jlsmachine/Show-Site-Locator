@@ -1,8 +1,14 @@
 import turfCircle from '@turf/circle';
 import turfDistance from '@turf/distance';
 import turfBearing from '@turf/bearing';
-import { point as turfPoint, lineString, polygon } from '@turf/helpers';
-import type { Feature, LineString, Polygon } from 'geojson';
+import turfUnion from '@turf/union';
+import {
+  point as turfPoint,
+  lineString,
+  polygon,
+  featureCollection,
+} from '@turf/helpers';
+import type { Feature, LineString, MultiPolygon, Polygon } from 'geojson';
 import {
   STRAP_WIDTH_IN,
   expandGroupToRacks,
@@ -10,6 +16,13 @@ import {
   type MortarRack,
   type RackGroup,
 } from '../data/racks';
+import {
+  getSafetyDistances,
+  type Jurisdiction,
+  type SafetyDistances,
+  type ShellSize,
+} from '../data/regulations';
+import type { SiteMarker } from '../data/planSchema';
 
 export const FT_TO_M = 0.3048;
 export const IN_TO_FT = 1 / 12;
@@ -417,4 +430,349 @@ export function feetPerPixel(latDeg: number, zoom: number): number {
   const metersPerPx =
     (156543.03392 * Math.cos((latDeg * Math.PI) / 180)) / Math.pow(2, zoom);
   return metersPerPx / FT_TO_M;
+}
+
+export interface SafetyEnvelopePlanInput {
+  center: [number, number];
+  jurisdiction: Jurisdiction;
+  maxShellSize: ShellSize;
+  autoSyncShellSize: boolean;
+  angledEnabled?: boolean;
+  aimBearingDeg?: number;
+  rackGroups: RackGroup[];
+  racks: MortarRack[];
+}
+
+/**
+ * Exact Minkowski sum of an oriented rectangle (halfXFt x halfYFt) with a disk of radiusFt.
+ * Gives the true safety setback perimeter measured from the outer edges of a mortar rack or group.
+ */
+export function createRoundedRectBuffer(
+  showCenter: [number, number],
+  offsetEastFt: number,
+  offsetNorthFt: number,
+  bearingDeg: number,
+  halfXFt: number,
+  halfYFt: number,
+  radiusFt: number,
+  cornerSteps = 14
+): Feature<Polygon> {
+  const r = Math.max(0.1, radiusFt);
+  const hx = Math.max(0, halfXFt);
+  const hy = Math.max(0, halfYFt);
+  const rad = (bearingDeg * Math.PI) / 180;
+  const cos = Math.cos(rad);
+  const sin = Math.sin(rad);
+
+  const ring: [number, number][] = [];
+  // 4 corners in CCW order starting at top-right (+hx, +hy)
+  const corners: Array<{ cx: number; cy: number; startDeg: number }> = [
+    { cx: hx, cy: hy, startDeg: 0 },
+    { cx: -hx, cy: hy, startDeg: 90 },
+    { cx: -hx, cy: -hy, startDeg: 180 },
+    { cx: hx, cy: -hy, startDeg: 270 },
+  ];
+
+  for (const c of corners) {
+    for (let i = 0; i <= cornerSteps; i++) {
+      const a = ((c.startDeg + (90 * i) / cornerSteps) * Math.PI) / 180;
+      const lx = c.cx + r * Math.cos(a);
+      const ly = c.cy + r * Math.sin(a);
+      const eastFt = offsetEastFt + lx * cos + ly * sin;
+      const northFt = offsetNorthFt - lx * sin + ly * cos;
+      ring.push(localFeetToLngLat(showCenter, eastFt, northFt));
+    }
+  }
+  // Close polygon ring
+  ring.push([ring[0][0], ring[0][1]]);
+  return polygon([ring]);
+}
+
+function unionPolygons(
+  polys: Feature<Polygon>[]
+): Feature<Polygon | MultiPolygon>[] {
+  if (polys.length === 0) return [];
+  if (polys.length === 1) return [polys[0]];
+  try {
+    const merged = turfUnion(featureCollection(polys));
+    if (merged) {
+      return [merged as Feature<Polygon | MultiPolygon>];
+    }
+  } catch {
+    // Fall back to individual lobes if a degenerate topology error occurs
+  }
+  return polys;
+}
+
+/**
+ * Computes a unioned safety-zone envelope wrapping the actual positions and footprints of
+ * every placed strapped rack group and standalone rack/drum.
+ *
+ * When plan.autoSyncShellSize is true, each group/rack uses its own caliber (true per-caliber NFPA 1123).
+ * When false, every placed group/rack uses the manual plan.maxShellSize override.
+ */
+export function buildSafetyEnvelope(
+  plan: SafetyEnvelopePlanInput,
+  radiusSelector: (d: SafetyDistances) => number | null,
+  shift?: {
+    bearingDeg: number;
+    shiftSelector: (d: SafetyDistances) => number;
+  }
+): Feature<Polygon | MultiPolygon>[] {
+  const hasAny = plan.rackGroups.length > 0 || plan.racks.length > 0;
+  const shiftRad = shift ? (shift.bearingDeg * Math.PI) / 180 : 0;
+  const shiftSin = Math.sin(shiftRad);
+  const shiftCos = Math.cos(shiftRad);
+
+  if (!hasAny) {
+    const d = getSafetyDistances(plan.jurisdiction, plan.maxShellSize);
+    const radiusFt = radiusSelector(d);
+    if (!radiusFt || radiusFt <= 0) return [];
+    const shiftFt = shift ? Math.max(0, shift.shiftSelector(d)) : 0;
+    const centerOrShifted =
+      shiftFt > 0
+        ? localFeetToLngLat(plan.center, shiftFt * shiftSin, shiftFt * shiftCos)
+        : plan.center;
+    return [createSafetyCircle(centerOrShifted, radiusFt, 128)];
+  }
+
+  const polys: Feature<Polygon>[] = [];
+
+  for (const g of plan.rackGroups) {
+    const caliber = plan.autoSyncShellSize ? g.caliber : plan.maxShellSize;
+    const d = getSafetyDistances(plan.jurisdiction, caliber);
+    const radiusFt = radiusSelector(d);
+    if (!radiusFt || radiusFt <= 0) continue;
+
+    const shiftFt = shift ? Math.max(0, shift.shiftSelector(d)) : 0;
+    const halfXFt = g.lengthIn / 24;
+    // Measure strictly from actual mortar racks on the strap (not empty strap overhang)
+    const halfYFt = Math.max(
+      g.widthIn / 24,
+      groupUsedSpanIn(g.rackCount, g.widthIn, g.gapIn) / 24
+    );
+
+    polys.push(
+      createRoundedRectBuffer(
+        plan.center,
+        g.offsetEastFt + shiftFt * shiftSin,
+        g.offsetNorthFt + shiftFt * shiftCos,
+        g.bearingDeg,
+        halfXFt,
+        halfYFt,
+        radiusFt,
+        14
+      )
+    );
+  }
+
+  for (const r of plan.racks) {
+    const caliber = plan.autoSyncShellSize ? r.caliber : plan.maxShellSize;
+    const d = getSafetyDistances(plan.jurisdiction, caliber);
+    const radiusFt = radiusSelector(d);
+    if (!radiusFt || radiusFt <= 0) continue;
+
+    const shiftFt = shift ? Math.max(0, shift.shiftSelector(d)) : 0;
+    const eastFt = r.offsetEastFt + shiftFt * shiftSin;
+    const northFt = r.offsetNorthFt + shiftFt * shiftCos;
+
+    if (r.kind === 'drum') {
+      const drumCenter = localFeetToLngLat(plan.center, eastFt, northFt);
+      polys.push(createSafetyCircle(drumCenter, radiusFt + r.lengthIn / 24, 56));
+    } else {
+      polys.push(
+        createRoundedRectBuffer(
+          plan.center,
+          eastFt,
+          northFt,
+          r.bearingDeg,
+          r.lengthIn / 24,
+          r.widthIn / 24,
+          radiusFt,
+          12
+        )
+      );
+    }
+  }
+
+  return unionPolygons(polys);
+}
+
+export interface LocalBoundsFt {
+  minEastFt: number;
+  maxEastFt: number;
+  minNorthFt: number;
+  maxNorthFt: number;
+}
+
+export function getAllPositionsBoundsFt(
+  plan: Pick<SitePlanStateLite, 'rackGroups' | 'racks'>
+): LocalBoundsFt {
+  let minEastFt = Infinity;
+  let maxEastFt = -Infinity;
+  let minNorthFt = Infinity;
+  let maxNorthFt = -Infinity;
+
+  const expand = (e: number, n: number, pad: number) => {
+    if (e - pad < minEastFt) minEastFt = e - pad;
+    if (e + pad > maxEastFt) maxEastFt = e + pad;
+    if (n - pad < minNorthFt) minNorthFt = n - pad;
+    if (n + pad > maxNorthFt) maxNorthFt = n + pad;
+  };
+
+  for (const g of plan.rackGroups) {
+    const halfDiagFt = Math.hypot(g.lengthIn / 24, g.strapLengthFt / 2);
+    expand(g.offsetEastFt, g.offsetNorthFt, halfDiagFt);
+  }
+  for (const r of plan.racks) {
+    const halfDiagFt = Math.hypot(r.lengthIn / 24, r.widthIn / 24);
+    expand(r.offsetEastFt, r.offsetNorthFt, halfDiagFt);
+  }
+
+  if (!Number.isFinite(minEastFt)) {
+    return { minEastFt: -12, maxEastFt: 12, minNorthFt: -12, maxNorthFt: 12 };
+  }
+  return { minEastFt, maxEastFt, minNorthFt, maxNorthFt };
+}
+
+type SitePlanStateLite = SafetyEnvelopePlanInput;
+
+export function getSafetyEnvelopeBoundsFt(
+  plan: SafetyEnvelopePlanInput & {
+    visibleRings?: {
+      specialHazards?: boolean;
+      healthCare?: boolean;
+    };
+  }
+): LocalBoundsFt {
+  const showSpecial = plan.visibleRings?.specialHazards ?? true;
+  const showHealthCare = plan.visibleRings?.healthCare ?? true;
+
+  let minEastFt = Infinity;
+  let maxEastFt = -Infinity;
+  let minNorthFt = Infinity;
+  let maxNorthFt = -Infinity;
+
+  const expand = (e: number, n: number, pad: number) => {
+    if (e - pad < minEastFt) minEastFt = e - pad;
+    if (e + pad > maxEastFt) maxEastFt = e + pad;
+    if (n - pad < minNorthFt) minNorthFt = n - pad;
+    if (n + pad > maxNorthFt) maxNorthFt = n + pad;
+  };
+
+  const maxRadFor = (cal: ShellSize) => {
+    const d = getSafetyDistances(plan.jurisdiction, cal);
+    const angledExtra = plan.angledEnabled
+      ? Math.max(0, d.spectatorVerticalFt - d.angledSpectatorFt)
+      : 0;
+    return Math.max(
+      d.spectatorVerticalFt + angledExtra,
+      showSpecial ? d.specialHazardsFt : 0,
+      plan.jurisdiction === 'NH' && showHealthCare ? d.healthCareDetentionFt : 0
+    );
+  };
+
+  if (plan.rackGroups.length === 0 && plan.racks.length === 0) {
+    const r = maxRadFor(plan.maxShellSize);
+    return { minEastFt: -r, maxEastFt: r, minNorthFt: -r, maxNorthFt: r };
+  }
+
+  for (const g of plan.rackGroups) {
+    const cal = plan.autoSyncShellSize ? g.caliber : plan.maxShellSize;
+    const halfDiagFt = Math.hypot(g.lengthIn / 24, g.strapLengthFt / 2);
+    expand(g.offsetEastFt, g.offsetNorthFt, halfDiagFt + maxRadFor(cal));
+  }
+  for (const r of plan.racks) {
+    const cal = plan.autoSyncShellSize ? r.caliber : plan.maxShellSize;
+    const halfDiagFt = Math.hypot(r.lengthIn / 24, r.widthIn / 24);
+    expand(r.offsetEastFt, r.offsetNorthFt, halfDiagFt + maxRadFor(cal));
+  }
+
+  return { minEastFt, maxEastFt, minNorthFt, maxNorthFt };
+}
+
+export interface MarkerComplianceResult {
+  nearestFt: number;
+  requiredFt: number;
+  worstSourceLabel: string;
+  pass: boolean;
+}
+
+/**
+ * Evaluates a clearance marker against EVERY placed group and standalone rack/drum,
+ * returning the nearest rack distance, controlling required clearance, and pass/check status.
+ */
+export function evaluateMarkerCompliance(
+  plan: SafetyEnvelopePlanInput,
+  marker: Pick<SiteMarker, 'type' | 'lngLat'>
+): MarkerComplianceResult {
+  const requiredFor = (d: SafetyDistances): number => {
+    if (marker.type === 'firing-panel') return d.firingPanelMinFt;
+    if (marker.type === 'ready-box') return d.readyBoxMinFt;
+    if (marker.type === 'overhead') return d.overheadClearanceFt;
+    if (marker.type === 'spectator') {
+      return plan.angledEnabled ? d.angledSpectatorFt : d.spectatorVerticalFt;
+    }
+    if (marker.type === 'building') return d.buildingsAndRoadsFt ?? 0;
+    if (marker.type === 'hazard') return d.specialHazardsFt;
+    return 0;
+  };
+
+  const sources: Array<{
+    label: string;
+    caliber: ShellSize;
+    lngLat: [number, number];
+  }> = [];
+
+  for (const g of plan.rackGroups) {
+    for (const r of expandGroupToRacks(g)) {
+      sources.push({
+        label: g.label,
+        caliber: plan.autoSyncShellSize ? g.caliber : plan.maxShellSize,
+        lngLat: localFeetToLngLat(plan.center, r.offsetEastFt, r.offsetNorthFt),
+      });
+    }
+  }
+  for (const r of plan.racks) {
+    sources.push({
+      label: r.label,
+      caliber: plan.autoSyncShellSize ? r.caliber : plan.maxShellSize,
+      lngLat: localFeetToLngLat(plan.center, r.offsetEastFt, r.offsetNorthFt),
+    });
+  }
+
+  if (sources.length === 0) {
+    const dFt = distanceFeet(plan.center, marker.lngLat);
+    const req = requiredFor(getSafetyDistances(plan.jurisdiction, plan.maxShellSize));
+    return {
+      nearestFt: dFt,
+      requiredFt: req,
+      worstSourceLabel: 'Show center',
+      pass: req === 0 || dFt >= req,
+    };
+  }
+
+  let nearestFt = Infinity;
+  let worstMargin = Infinity;
+  let requiredFt = 0;
+  let worstSourceLabel = sources[0].label;
+
+  for (const src of sources) {
+    const dFt = distanceFeet(src.lngLat, marker.lngLat);
+    if (dFt < nearestFt) nearestFt = dFt;
+    const req = requiredFor(getSafetyDistances(plan.jurisdiction, src.caliber));
+    const margin = dFt - req;
+    if (margin < worstMargin) {
+      worstMargin = margin;
+      requiredFt = req;
+      worstSourceLabel = src.label;
+    }
+  }
+
+  return {
+    nearestFt,
+    requiredFt,
+    worstSourceLabel,
+    pass: requiredFt === 0 || worstMargin >= 0,
+  };
 }

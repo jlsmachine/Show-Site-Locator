@@ -19,7 +19,6 @@ import {
 } from 'lucide-react';
 import {
   MARKER_META,
-  getAllEffectiveRacks,
   type MarkerType,
   type SitePlanState,
   type VisibleRings,
@@ -50,7 +49,7 @@ import {
 import {
   bearingDegrees,
   distanceFeet,
-  distanceToNearestRackFt,
+  evaluateMarkerCompliance,
 } from '../geo/geometry';
 import type { InteractionMode } from './TopBar';
 
@@ -136,7 +135,6 @@ export function Sidebar({
   const distances = getSafetyDistances(plan.jurisdiction, plan.maxShellSize);
   const info = JURISDICTION_INFO[plan.jurisdiction];
   const stats = getRackStats(plan.racks, plan.rackGroups);
-  const effectiveRacks = getAllEffectiveRacks(plan);
   const spacingIssues = validateRackSpacing(plan.racks, plan.jurisdiction, plan.rackGroups);
 
   const selectedGroup = plan.rackGroups.find((g) => g.id === selectedGroupId) ?? null;
@@ -274,6 +272,7 @@ export function Sidebar({
                 onChange={(e) =>
                   onUpdatePlan((prev) => ({
                     ...prev,
+                    autoSyncShellSize: false,
                     maxShellSize: Number(e.target.value) as ShellSize,
                   }))
                 }
@@ -302,8 +301,16 @@ export function Sidebar({
                     })
                   }
                 />
-                <span>Auto-match largest placed rack</span>
+                <span>Per-caliber zones &amp; auto-match largest rack</span>
               </label>
+
+              <p className="section-note">
+                {plan.autoSyncShellSize
+                  ? 'Zones wrap every placed rack using its own shell size (NFPA 1123).'
+                  : `Zones wrap every placed rack using manual ${formatShellSize(
+                      plan.maxShellSize
+                    )} override.`}
+              </p>
 
               <table className="distance-table" aria-label="Safety separation distances">
                 <thead>
@@ -1405,20 +1412,7 @@ export function Sidebar({
                 <div className="item-list" style={{ maxHeight: 320 }}>
                   {plan.markers.map((m) => {
                     const meta = MARKER_META[m.type];
-                    const dFt = distanceToNearestRackFt(plan.center, effectiveRacks, m.lngLat);
-                    let required = 0;
-                    if (m.type === 'firing-panel') required = distances.firingPanelMinFt;
-                    if (m.type === 'ready-box') required = distances.readyBoxMinFt;
-                    if (m.type === 'overhead') required = distances.overheadClearanceFt;
-                    if (m.type === 'spectator') {
-                      required = plan.angledEnabled
-                        ? distances.angledSpectatorFt
-                        : distances.spectatorVerticalFt;
-                    }
-                    if (m.type === 'building') required = distances.buildingsAndRoadsFt ?? 0;
-                    if (m.type === 'hazard') required = distances.specialHazardsFt;
-
-                    const pass = required === 0 || dFt >= required;
+                    const check = evaluateMarkerCompliance(plan, m);
                     return (
                       <div key={m.id} className="list-item" style={{ cursor: 'default' }}>
                         <div className="list-item-main" style={{ flex: 1 }}>
@@ -1432,14 +1426,18 @@ export function Sidebar({
                           />
                           <span className="list-item-sub tabular">
                             <span className="swatch" style={{ background: meta.color }} />
-                            {Math.round(dFt)} ft from nearest rack
-                            {required > 0 ? ` (min ${required} ft)` : ''}
+                            {Math.round(check.nearestFt)} ft from nearest rack
+                            {check.requiredFt > 0
+                              ? ` (min ${check.requiredFt} ft · ${check.worstSourceLabel})`
+                              : ''}
                           </span>
                         </div>
                         <span
-                          className={`status-text ${required === 0 ? '' : pass ? 'pass' : 'fail'}`}
+                          className={`status-text ${
+                            check.requiredFt === 0 ? '' : check.pass ? 'pass' : 'fail'
+                          }`}
                         >
-                          {required === 0 ? 'Ref' : pass ? 'Pass' : 'Check'}
+                          {check.requiredFt === 0 ? 'Ref' : check.pass ? 'Pass' : 'Check'}
                         </span>
                         <button
                           type="button"

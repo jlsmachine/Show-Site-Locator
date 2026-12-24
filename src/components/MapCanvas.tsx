@@ -16,12 +16,11 @@ import {
 } from '../data/basemaps';
 import {
   MARKER_META,
-  getAllEffectiveRacks,
   type MarkerType,
   type MeasurementSegment,
   type SitePlanState,
 } from '../data/planSchema';
-import { CALIBER_COLORS, getRackStats } from '../data/racks';
+import { CALIBER_COLORS } from '../data/racks';
 import {
   formatShellSize,
   getSafetyDistances,
@@ -31,10 +30,11 @@ import {
 } from '../data/regulations';
 import {
   bearingDegrees,
-  createAngledFalloutGeometry,
-  createSafetyCircle,
+  buildSafetyEnvelope,
   distanceFeet,
+  getAllPositionsBoundsFt,
   getGroupRotationHandleGeometry,
+  getSafetyEnvelopeBoundsFt,
   lngLatToLocalFeet,
   localFeetToLngLat,
   rackGroupToGeoJSON,
@@ -458,7 +458,6 @@ export const MapCanvas = forwardRef<MapCanvasHandle, MapCanvasProps>(function Ma
   const updateOverlayData = (map: maplibregl.Map) => {
     if (!styleReadyRef.current) return;
     const p = latestPlanRef.current;
-    const d = getSafetyDistances(p.jurisdiction, p.maxShellSize);
 
     setSourceData(
       map,
@@ -466,7 +465,7 @@ export const MapCanvas = forwardRef<MapCanvasHandle, MapCanvasProps>(function Ma
       p.visibleRings.specialHazards
         ? {
             type: 'FeatureCollection',
-            features: [createSafetyCircle(p.center, d.specialHazardsFt)],
+            features: buildSafetyEnvelope(p, (d) => d.specialHazardsFt),
           }
         : emptyFC()
     );
@@ -474,12 +473,12 @@ export const MapCanvas = forwardRef<MapCanvasHandle, MapCanvasProps>(function Ma
     setSourceData(
       map,
       'healthcare',
-      p.jurisdiction === 'NH' &&
-        p.visibleRings.healthCare &&
-        d.healthCareDetentionFt > d.specialHazardsFt
+      p.jurisdiction === 'NH' && p.visibleRings.healthCare
         ? {
             type: 'FeatureCollection',
-            features: [createSafetyCircle(p.center, d.healthCareDetentionFt)],
+            features: buildSafetyEnvelope(p, (d) =>
+              d.healthCareDetentionFt > d.specialHazardsFt ? d.healthCareDetentionFt : null
+            ),
           }
         : emptyFC()
     );
@@ -487,20 +486,21 @@ export const MapCanvas = forwardRef<MapCanvasHandle, MapCanvasProps>(function Ma
     setSourceData(
       map,
       'nh-tents',
-      p.jurisdiction === 'NH' && p.visibleRings.nhTents && d.tentsFt
-        ? { type: 'FeatureCollection', features: [createSafetyCircle(p.center, d.tentsFt)] }
+      p.jurisdiction === 'NH' && p.visibleRings.nhTents
+        ? {
+            type: 'FeatureCollection',
+            features: buildSafetyEnvelope(p, (d) => d.tentsFt),
+          }
         : emptyFC()
     );
 
     setSourceData(
       map,
       'nh-bldg-roads',
-      p.jurisdiction === 'NH' &&
-        p.visibleRings.nhBuildingsRoads &&
-        d.buildingsAndRoadsFt
+      p.jurisdiction === 'NH' && p.visibleRings.nhBuildingsRoads
         ? {
             type: 'FeatureCollection',
-            features: [createSafetyCircle(p.center, d.buildingsAndRoadsFt)],
+            features: buildSafetyEnvelope(p, (d) => d.buildingsAndRoadsFt),
           }
         : emptyFC()
     );
@@ -511,37 +511,86 @@ export const MapCanvas = forwardRef<MapCanvasHandle, MapCanvasProps>(function Ma
       p.visibleRings.spectatorVertical
         ? {
             type: 'FeatureCollection',
-            features: [createSafetyCircle(p.center, d.spectatorVerticalFt)],
+            features: buildSafetyEnvelope(p, (d) => d.spectatorVerticalFt),
           }
         : emptyFC()
     );
 
     if (p.angledEnabled) {
-      const angled = createAngledFalloutGeometry(
-        p.center,
-        d.spectatorVerticalFt,
-        d.angledSpectatorFt,
-        p.aimBearingDeg
-      );
+      const falloutFeatures = buildSafetyEnvelope(p, (d) => d.spectatorVerticalFt, {
+        bearingDeg: p.aimBearingDeg,
+        shiftSelector: (d) => Math.max(0, d.spectatorVerticalFt - d.angledSpectatorFt),
+      });
       setSourceData(map, 'angled-fallout', {
         type: 'FeatureCollection',
-        features: [angled.falloutPolygon],
+        features: falloutFeatures,
       });
+
+      const rad = (p.aimBearingDeg * Math.PI) / 180;
+      const sin = Math.sin(rad);
+      const cos = Math.cos(rad);
+      const arrowLines: Feature<LineString>[] = [];
+      if (p.rackGroups.length === 0 && p.racks.length === 0) {
+        const d = getSafetyDistances(p.jurisdiction, p.maxShellSize);
+        const shiftFt = Math.max(0, d.spectatorVerticalFt - d.angledSpectatorFt);
+        const lenFt = d.spectatorVerticalFt + shiftFt;
+        arrowLines.push({
+          type: 'Feature',
+          properties: {},
+          geometry: {
+            type: 'LineString',
+            coordinates: [p.center, localFeetToLngLat(p.center, lenFt * sin, lenFt * cos)],
+          },
+        });
+      } else {
+        for (const g of p.rackGroups) {
+          const cal = p.autoSyncShellSize ? g.caliber : p.maxShellSize;
+          const d = getSafetyDistances(p.jurisdiction, cal);
+          const shiftFt = Math.max(0, d.spectatorVerticalFt - d.angledSpectatorFt);
+          const lenFt = d.spectatorVerticalFt + shiftFt;
+          const start = localFeetToLngLat(p.center, g.offsetEastFt, g.offsetNorthFt);
+          const end = localFeetToLngLat(
+            p.center,
+            g.offsetEastFt + lenFt * sin,
+            g.offsetNorthFt + lenFt * cos
+          );
+          arrowLines.push({
+            type: 'Feature',
+            properties: {},
+            geometry: { type: 'LineString', coordinates: [start, end] },
+          });
+        }
+        for (const r of p.racks) {
+          const cal = p.autoSyncShellSize ? r.caliber : p.maxShellSize;
+          const d = getSafetyDistances(p.jurisdiction, cal);
+          const shiftFt = Math.max(0, d.spectatorVerticalFt - d.angledSpectatorFt);
+          const lenFt = d.spectatorVerticalFt + shiftFt;
+          const start = localFeetToLngLat(p.center, r.offsetEastFt, r.offsetNorthFt);
+          const end = localFeetToLngLat(
+            p.center,
+            r.offsetEastFt + lenFt * sin,
+            r.offsetNorthFt + lenFt * cos
+          );
+          arrowLines.push({
+            type: 'Feature',
+            properties: {},
+            geometry: { type: 'LineString', coordinates: [start, end] },
+          });
+        }
+      }
       setSourceData(map, 'angled-arrow', {
         type: 'FeatureCollection',
-        features: [angled.aimArrowLine],
+        features: arrowLines,
       });
     } else {
       setSourceData(map, 'angled-fallout', emptyFC());
       setSourceData(map, 'angled-arrow', emptyFC());
     }
 
-    const effectiveRacks = getAllEffectiveRacks(p);
-    if (p.visibleRings.overheadCluster && effectiveRacks.length > 0) {
-      const stats = getRackStats(p.racks, p.rackGroups);
+    if (p.visibleRings.overheadCluster && (p.rackGroups.length > 0 || p.racks.length > 0)) {
       setSourceData(map, 'overhead-cluster', {
         type: 'FeatureCollection',
-        features: [createSafetyCircle(p.center, stats.maxOffsetFt + d.overheadClearanceFt, 96)],
+        features: buildSafetyEnvelope(p, (d) => d.overheadClearanceFt),
       });
     } else {
       setSourceData(map, 'overhead-cluster', emptyFC());
@@ -673,15 +722,11 @@ export const MapCanvas = forwardRef<MapCanvasHandle, MapCanvasProps>(function Ma
     const map = mapRef.current;
     if (!map) return;
     const p = latestPlanRef.current;
-    const d = getSafetyDistances(p.jurisdiction, p.maxShellSize);
-    const maxRadius = Math.max(
-      d.spectatorVerticalFt,
-      p.visibleRings.specialHazards ? d.specialHazardsFt : 0,
-      p.jurisdiction === 'NH' && p.visibleRings.healthCare ? d.healthCareDetentionFt : 0
-    );
-    const padFt = maxRadius * 1.12;
-    const sw = localFeetToLngLat(p.center, -padFt, -padFt);
-    const ne = localFeetToLngLat(p.center, padFt, padFt);
+    const b = getSafetyEnvelopeBoundsFt(p);
+    const padE = (b.maxEastFt - b.minEastFt) * 0.06;
+    const padN = (b.maxNorthFt - b.minNorthFt) * 0.06;
+    const sw = localFeetToLngLat(p.center, b.minEastFt - padE, b.minNorthFt - padN);
+    const ne = localFeetToLngLat(p.center, b.maxEastFt + padE, b.maxNorthFt + padN);
     map.fitBounds([sw, ne], { padding: 48, duration: 500 });
   };
 
@@ -689,10 +734,10 @@ export const MapCanvas = forwardRef<MapCanvasHandle, MapCanvasProps>(function Ma
     const map = mapRef.current;
     if (!map) return;
     const p = latestPlanRef.current;
-    const stats = getRackStats(p.racks, p.rackGroups);
-    const spanFt = Math.max(14, stats.maxOffsetFt + 5);
-    const sw = localFeetToLngLat(p.center, -spanFt, -spanFt);
-    const ne = localFeetToLngLat(p.center, spanFt, spanFt);
+    const b = getAllPositionsBoundsFt(p);
+    const pad = 6;
+    const sw = localFeetToLngLat(p.center, b.minEastFt - pad, b.minNorthFt - pad);
+    const ne = localFeetToLngLat(p.center, b.maxEastFt + pad, b.maxNorthFt + pad);
     map.fitBounds([sw, ne], { padding: 70, maxZoom: 21.5, duration: 600 });
   };
 
@@ -972,6 +1017,7 @@ export const MapCanvas = forwardRef<MapCanvasHandle, MapCanvasProps>(function Ma
     plan.center,
     plan.jurisdiction,
     plan.maxShellSize,
+    plan.autoSyncShellSize,
     plan.angledEnabled,
     plan.aimBearingDeg,
     plan.visibleRings,

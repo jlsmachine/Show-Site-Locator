@@ -15,8 +15,10 @@ import {
   validateRackSpacing,
 } from '../data/racks';
 import {
+  buildSafetyEnvelope,
   createAngledFalloutGeometry,
   distanceFeet,
+  evaluateMarkerCompliance,
   getGroupRotationHandleGeometry,
   localFeetToLngLat,
   rackGroupToGeoJSON,
@@ -308,5 +310,115 @@ describe('12 ft wood-strapped rack groups', () => {
     const narrowGap = createStrappedGroup(4, { rackCount: 4, gapIn: 4, strapLengthFt: 12 });
     const issuesGap = validateRackSpacing([], 'MA', [narrowGap]);
     expect(issuesGap.some((i) => i.message.includes('MA requires 8 in.'))).toBe(true);
+  });
+});
+
+describe('Dynamic rack-aware safety zone envelopes', () => {
+  const center: [number, number] = [-71.3292, 42.6336];
+
+  function envelopeEastMaxFt(
+    features: ReturnType<typeof buildSafetyEnvelope>
+  ): number {
+    let maxLng = -Infinity;
+    const visit = (coords: unknown) => {
+      if (!Array.isArray(coords)) return;
+      if (typeof coords[0] === 'number' && typeof coords[1] === 'number') {
+        if (coords[0] > maxLng) maxLng = coords[0];
+        return;
+      }
+      for (const c of coords) visit(c);
+    };
+    for (const f of features) visit(f.geometry.coordinates);
+    return distanceFeet(center, [maxLng, center[1]]);
+  }
+
+  it('expands safety envelope when a 4 in. group is moved 200 ft East', () => {
+    const movedGroup = createStrappedGroup(4, {
+      offsetEastFt: 200,
+      offsetNorthFt: 0,
+      bearingDeg: 0,
+    });
+    const env = buildSafetyEnvelope(
+      {
+        center,
+        jurisdiction: 'MA',
+        maxShellSize: 4,
+        autoSyncShellSize: true,
+        rackGroups: [movedGroup],
+        racks: [],
+      },
+      (d) => d.spectatorVerticalFt
+    );
+    expect(env).toHaveLength(1);
+    const eastReachFt = envelopeEastMaxFt(env);
+    // 200 ft offset + half rack length (1.42 ft) + 280 ft spectator radius ≈ 481.4 ft
+    expect(eastReachFt).toBeGreaterThan(478);
+    expect(eastReachFt).toBeLessThan(485);
+  });
+
+  it('unions distant groups into a MultiPolygon and wraps overhead 25 ft buffer tightly', () => {
+    const g3 = createStrappedGroup(3, { offsetEastFt: 0, offsetNorthFt: 0 });
+    const g4 = createStrappedGroup(4, { offsetEastFt: 600, offsetNorthFt: 0 });
+
+    const spectatorEnv = buildSafetyEnvelope(
+      {
+        center,
+        jurisdiction: 'MA',
+        maxShellSize: 4,
+        autoSyncShellSize: true,
+        rackGroups: [g3, g4],
+        racks: [],
+      },
+      (d) => d.spectatorVerticalFt
+    );
+    expect(spectatorEnv).toHaveLength(1);
+    expect(spectatorEnv[0].geometry.type).toBe('MultiPolygon');
+    expect((spectatorEnv[0].geometry.coordinates as unknown[]).length).toBe(2);
+
+    const overheadEnv = buildSafetyEnvelope(
+      {
+        center,
+        jurisdiction: 'MA',
+        maxShellSize: 4,
+        autoSyncShellSize: true,
+        rackGroups: [g3, g4],
+        racks: [],
+      },
+      (d) => d.overheadClearanceFt
+    );
+    expect(overheadEnv).toHaveLength(1);
+    expect(overheadEnv[0].geometry.type).toBe('MultiPolygon');
+    // East edge of 25 ft overhead buffer on g4 (~600 + 1.4 + 25 ≈ 626 ft)
+    const eastMax = envelopeEastMaxFt(overheadEnv);
+    expect(eastMax).toBeGreaterThan(624);
+    expect(eastMax).toBeLessThan(630);
+  });
+
+  it('evaluates marker compliance per placed group caliber and position', () => {
+    const g3 = createStrappedGroup(3, { offsetEastFt: 0, offsetNorthFt: 0 });
+    const g4 = createStrappedGroup(4, { offsetEastFt: 500, offsetNorthFt: 0 });
+    const planInput = {
+      center,
+      jurisdiction: 'MA' as const,
+      maxShellSize: 4 as const,
+      autoSyncShellSize: true,
+      rackGroups: [g3, g4],
+      racks: [],
+    };
+
+    // Spectator pin 230 ft North of 3" group passes (>= 210 ft)
+    const passCheck = evaluateMarkerCompliance(planInput, {
+      type: 'spectator',
+      lngLat: localFeetToLngLat(center, 0, 230),
+    });
+    expect(passCheck.pass).toBe(true);
+
+    // Spectator pin 230 ft North of moved 4" group fails (< 280 ft)
+    const failCheck = evaluateMarkerCompliance(planInput, {
+      type: 'spectator',
+      lngLat: localFeetToLngLat(center, 500, 230),
+    });
+    expect(failCheck.pass).toBe(false);
+    expect(failCheck.requiredFt).toBe(280);
   });
 });

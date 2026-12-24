@@ -1,5 +1,5 @@
 import { jsPDF } from 'jspdf';
-import { getAllEffectiveRacks, MARKER_META, type SitePlanState } from '../data/planSchema';
+import { MARKER_META, type SitePlanState } from '../data/planSchema';
 import {
   JURISDICTION_INFO,
   formatShellSize,
@@ -9,7 +9,7 @@ import { getRackStats, validateRackSpacing } from '../data/racks';
 import {
   bearingDegrees,
   distanceFeet,
-  distanceToNearestRackFt,
+  evaluateMarkerCompliance,
   feetPerPixel,
 } from '../geo/geometry';
 
@@ -254,7 +254,6 @@ export async function exportPdfDiagram(
   const info = JURISDICTION_INFO[plan.jurisdiction];
   const stats = getRackStats(plan.racks, plan.rackGroups);
   const spacingIssues = validateRackSpacing(plan.racks, plan.jurisdiction, plan.rackGroups);
-  const effectiveRacks = getAllEffectiveRacks(plan);
 
   const doc = new jsPDF({
     orientation: 'landscape',
@@ -494,25 +493,16 @@ export async function exportPdfDiagram(
     y += 0.22;
   } else {
     for (const m of plan.markers.slice(0, 10)) {
-      const dFt = distanceToNearestRackFt(plan.center, effectiveRacks, m.lngLat);
-      let req = 0;
-      if (m.type === 'firing-panel') req = distances.firingPanelMinFt;
-      if (m.type === 'ready-box') req = distances.readyBoxMinFt;
-      if (m.type === 'overhead') req = distances.overheadClearanceFt;
-      if (m.type === 'spectator') {
-        req = plan.angledEnabled
-          ? distances.angledSpectatorFt
-          : distances.spectatorVerticalFt;
-      }
-      if (m.type === 'building') req = distances.buildingsAndRoadsFt ?? 0;
-      if (m.type === 'hazard') req = distances.specialHazardsFt;
-
-      const pass = req === 0 || dFt >= req;
+      const check = evaluateMarkerCompliance(plan, m);
       doc.text(m.label, margin + 0.06, y + 0.02);
       doc.text(MARKER_META[m.type].label, margin + 1.8, y + 0.02);
-      doc.text(`${Math.round(dFt)} ft`, margin + 3.15, y + 0.02);
-      doc.setTextColor(pass ? 5 : 185, pass ? 120 : 28, pass ? 87 : 28);
-      doc.text(req === 0 ? 'Ref' : pass ? 'PASS' : `CHECK (<${req})`, margin + 4.2, y + 0.02);
+      doc.text(`${Math.round(check.nearestFt)} ft`, margin + 3.15, y + 0.02);
+      doc.setTextColor(check.pass ? 5 : 185, check.pass ? 120 : 28, check.pass ? 87 : 28);
+      doc.text(
+        check.requiredFt === 0 ? 'Ref' : check.pass ? 'PASS' : `CHECK (<${check.requiredFt})`,
+        margin + 4.2,
+        y + 0.02
+      );
       doc.setTextColor(15, 23, 42);
       y += 0.2;
     }
